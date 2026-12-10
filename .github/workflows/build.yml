@@ -174,21 +174,85 @@ jobs:
           set -euo pipefail
           test -x /usr/bin/aarch64-linux-gnu-ld
           mkdir -p "$GITHUB_WORKSPACE/ci-tools" "$BUILD_OUT/diagnostics"
+          cat > "$GITHUB_WORKSPACE/ci-tools/rtic-layout.py" <<'PY'
+          """Move the late RTIC block into main BSS in a derived script only."""
+          from pathlib import Path
+          import difflib
+          import re
+          import sys
+
+          original, target = map(Path, sys.argv[1:])
+          source = original.read_text()
+          sections = list(re.finditer(
+              r"(?P<head>\.bss\s*:\s*[^{}]*\{)(?P<body>[^{}]*)(?P<tail>\})",
+              source,
+          ))
+          if len(sections) != 2:
+              sys.exit("RTIC layout: expected exactly two stock BSS output sections")
+          main, late = sections
+          image_end = re.search(r"(?<!\w)_end\s*=", source)
+          if (
+              "AT(ADDR(.bss)" not in main.group("head").replace(" ", "")
+              or "*(COMMON)" not in main.group("body")
+              or ".bss.rtic" in main.group("body")
+              or not all(t in late.group("body") for t in (
+                  "__bss_rtic_start", "KEEP(*(.bss.rtic))", "__bss_rtic_end",
+              ))
+              or not main.end() < source.index("__bss_stop")
+              or image_end is None
+              or not image_end.start() < late.start()
+              or any(source.count(t) != 1 for t in (
+                  "__bss_rtic_start", "__bss_rtic_end", "KEEP(*(.bss.rtic))",
+              ))
+          ):
+              sys.exit("RTIC layout: unexpected stock layout; refusing transformation")
+          # Preserve the original RTIC contents and alignment exactly.
+          derived = (
+              source[:main.end("body")] + "\n" + late.group("body") + "\n"
+              + source[main.end("body"):late.start()] + source[late.end():]
+          )
+          derived += """
+          ASSERT(__bss_rtic_start >= __bss_start, "RTIC precedes kernel BSS")
+          ASSERT(__bss_rtic_end <= __bss_stop, "RTIC exceeds kernel BSS")
+          ASSERT(__bss_rtic_start >= _text, "RTIC outside kernel address range")
+          ASSERT(__bss_rtic_end <= _end, "RTIC exceeds kernel image")
+          ASSERT((__bss_rtic_start & 4095) == 0, "RTIC start is not page aligned")
+          ASSERT((__bss_rtic_end & 4095) == 0, "RTIC end is not page aligned")
+          """
+          target.parent.mkdir(parents=True, exist_ok=True)
+          (target.parent / "vmlinux.stock.lds").write_text(source)
+          target.write_text(derived)
+          (target.parent / "rtic-layout.diff").write_text("".join(difflib.unified_diff(
+              source.splitlines(True), derived.splitlines(True),
+              fromfile="vmlinux.stock.lds", tofile=target.name,
+          )))
+          print("RTIC layout: moved existing RTIC block inside main BSS", file=sys.stderr)
+          PY
           cat > "$GITHUB_WORKSPACE/ci-tools/final-link" <<'SH'
           #!/usr/bin/env bash
           set -euo pipefail
+          arguments=("$@")
           output=vmlinux
-          previous=
-          for argument in "$@"; do
-            if [ "$previous" = -o ]; then output="$argument"; fi
-            previous="$argument"
+          script_index=-1
+          for ((i=0; i < $#; i++)); do
+            case "${arguments[i]}" in
+              -o) output="${arguments[i+1]}" ;;
+              -T) script_index=$((i+1)) ;;
+            esac
           done
+          if [ "$script_index" -lt 0 ]; then
+            printf 'Final link: missing -T script argument\n' >&2
+            exit 1
+          fi
+          derived="$BUILD_OUT/diagnostics/vmlinux.rtic-layout.lds"
+          python3 "$GITHUB_WORKSPACE/ci-tools/rtic-layout.py" "${arguments[script_index]}" "$derived"
+          arguments[script_index]="$derived"
           map="$BUILD_OUT/diagnostics/link-$(basename "$output").map"
           {
-            printf '%q ' /usr/bin/aarch64-linux-gnu-ld "$@" "-Map=$map" --cref
+            printf '%q ' /usr/bin/aarch64-linux-gnu-ld "${arguments[@]}" "-Map=$map" --cref
             printf '\n'
           } >> "$BUILD_OUT/diagnostics/final-link-commands.log"
-          exec /usr/bin/aarch64-linux-gnu-ld "$@" "-Map=$map" --cref
+          exec /usr/bin/aarch64-linux-gnu-ld "${arguments[@]}" "-Map=$map" --cref
           SH
           chmod +x "$GITHUB_WORKSPACE/ci-tools/final-link"
 
