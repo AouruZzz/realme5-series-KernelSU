@@ -103,6 +103,72 @@ jobs:
             gcc --version
           } >> "$BUILD_OUT/diagnostics/build-info.txt"
 
+      - name: Prepare Genksyms Compatibility Wrapper
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/ci-tools"
+          cat > "$GITHUB_WORKSPACE/ci-tools/genksyms-compat" <<'PY'
+          #!/usr/bin/env python3
+          """Normalize one static helper's return type for the stock parser only."""
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          data = sys.stdin.buffer.read()
+          helper = b"__gsi_update_mhi_channel_scratch"
+          affected = helper in data
+          out = Path(os.environ["BUILD_OUT"])
+          diagnostics = out / "diagnostics"
+          if affected:
+              pattern = (
+                  rb"(static\s+union\s+)__attribute_*\s*"
+                  rb"\(\(\s*(?:packed|__packed__)\s*\)\)"
+                  rb"(\s+gsi_channel_scratch\s+"
+                  rb"__gsi_update_mhi_channel_scratch\s*\()"
+              )
+              original = data
+              data, count = re.subn(pattern, rb"\1\2", data)
+              diagnostics.mkdir(parents=True, exist_ok=True)
+              (diagnostics / "gsi-genksyms.original.i").write_bytes(original)
+              (diagnostics / "gsi-genksyms.compat.i").write_bytes(data)
+              if count != 1:
+                  sys.exit("genksyms compatibility: expected exactly one helper return annotation")
+              print("genksyms compatibility: normalized one static GSI helper return type; C compiler input unchanged", file=sys.stderr)
+
+          # Preserve caller arguments and native exit status for CRC generation.
+          result = subprocess.run(
+              [str(out / "scripts/genksyms/genksyms"), *sys.argv[1:]],
+              input=data, stdout=subprocess.PIPE,
+          )
+          if affected:
+              (diagnostics / "gsi-genksyms.crcs").write_bytes(result.stdout)
+              # A separate diagnostic pass keeps -w from changing build behavior.
+              audit = subprocess.run(
+                  [str(out / "scripts/genksyms/genksyms"), *sys.argv[1:], "-w"],
+                  input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+              )
+              (diagnostics / "gsi-genksyms-parser.log").write_bytes(audit.stderr)
+              crc = re.search(
+                  rb"__crc_gsi_write_channel_scratch\s*=\s*0x[0-9a-fA-F]+\s*;",
+                  result.stdout,
+              )
+              report = (
+                  "Static helper return annotations normalized: 1\n"
+                  f"Native genksyms exit status: {result.returncode}\n"
+                  f"Diagnostic parser exit status: {audit.returncode}\n"
+                  f"Export CRC emitted: {crc is not None}\n"
+              )
+              (diagnostics / "gsi-genksyms-report.txt").write_text(report)
+              if crc is None:
+                  sys.exit("genksyms compatibility: GSI export CRC missing; inspect diagnostics")
+              print(crc.group().decode(), file=sys.stderr)
+          sys.stdout.buffer.write(result.stdout)
+          sys.exit(result.returncode)
+          PY
+          chmod +x "$GITHUB_WORKSPACE/ci-tools/genksyms-compat"
+
       - name: Configure and Compile Stock Kernel
         run: |
           set -euo pipefail
@@ -118,6 +184,9 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu-
             CROSS_COMPILE_ARM32=arm-linux-gnueabi-
             LD=ld.lld
+            # Keep LLVM for intermediate links; use GNU BFD for final EFI links.
+            LDFINAL_vmlinux=/usr/bin/aarch64-linux-gnu-ld
+            "GENKSYMS=$GITHUB_WORKSPACE/ci-tools/genksyms-compat"
             AR=llvm-ar
             NM=llvm-nm
             OBJCOPY=llvm-objcopy
@@ -141,7 +210,17 @@ jobs:
 
           # Produce a compressed image and DTBs explicitly. This does not
           # package boot.img or assume that a standalone dtbo.img exists.
-          make -j"$(nproc)" "${make_args[@]}" Image.gz dtbs 2>&1 | tee "$BUILD_OUT/diagnostics/build.log"
+          test -x /usr/bin/aarch64-linux-gnu-ld
+          printf 'Final linker: /usr/bin/aarch64-linux-gnu-ld\nGenksyms: stock parser with static-helper input normalization\n' >> "$BUILD_OUT/diagnostics/build-info.txt"
+
+          # Verify CRC generation before attempting the full kernel link.
+          make -j"$(nproc)" "${make_args[@]}" drivers/platform/msm/gsi/gsi.o 2>&1 | tee "$BUILD_OUT/diagnostics/build.log"
+          llvm-nm --defined-only "$BUILD_OUT/drivers/platform/msm/gsi/gsi.o" > "$BUILD_OUT/diagnostics/gsi-symbols.txt"
+          if ! awk '$3 == "__crc_gsi_write_channel_scratch" { print; found = 1 } END { exit !found }' "$BUILD_OUT/diagnostics/gsi-symbols.txt"; then
+            printf '::error::GSI export CRC is still undefined; inspect genksyms diagnostics\n'
+            exit 1
+          fi
+          make -j"$(nproc)" "${make_args[@]}" Image.gz dtbs 2>&1 | tee -a "$BUILD_OUT/diagnostics/build.log"
 
       - name: Verify Stock Source and Collect Diagnostics
         if: ${{ always() && steps.checkout.outcome == 'success' }}
