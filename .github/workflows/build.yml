@@ -169,6 +169,29 @@ jobs:
           PY
           chmod +x "$GITHUB_WORKSPACE/ci-tools/genksyms-compat"
 
+      - name: Prepare Final Link Diagnostics
+        run: |
+          set -euo pipefail
+          test -x /usr/bin/aarch64-linux-gnu-ld
+          mkdir -p "$GITHUB_WORKSPACE/ci-tools" "$BUILD_OUT/diagnostics"
+          cat > "$GITHUB_WORKSPACE/ci-tools/final-link" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          output=vmlinux
+          previous=
+          for argument in "$@"; do
+            if [ "$previous" = -o ]; then output="$argument"; fi
+            previous="$argument"
+          done
+          map="$BUILD_OUT/diagnostics/link-$(basename "$output").map"
+          {
+            printf '%q ' /usr/bin/aarch64-linux-gnu-ld "$@" "-Map=$map" --cref
+            printf '\n'
+          } >> "$BUILD_OUT/diagnostics/final-link-commands.log"
+          exec /usr/bin/aarch64-linux-gnu-ld "$@" "-Map=$map" --cref
+          SH
+          chmod +x "$GITHUB_WORKSPACE/ci-tools/final-link"
+
       - name: Configure and Compile Stock Kernel
         run: |
           set -euo pipefail
@@ -185,7 +208,7 @@ jobs:
             CROSS_COMPILE_ARM32=arm-linux-gnueabi-
             LD=ld.lld
             # Keep LLVM for intermediate links; use GNU BFD for final EFI links.
-            LDFINAL_vmlinux=/usr/bin/aarch64-linux-gnu-ld
+            "LDFINAL_vmlinux=$GITHUB_WORKSPACE/ci-tools/final-link"
             "GENKSYMS=$GITHUB_WORKSPACE/ci-tools/genksyms-compat"
             AR=llvm-ar
             NM=llvm-nm
@@ -229,6 +252,21 @@ jobs:
           mkdir -p "$BUILD_OUT/diagnostics"
           if [ -f "$BUILD_OUT/.config" ]; then
             cp "$BUILD_OUT/.config" "$BUILD_OUT/diagnostics/kernel.config"
+          fi
+          if [ -f "$BUILD_OUT/arch/arm64/kernel/vmlinux.lds" ]; then
+            cp "$BUILD_OUT/arch/arm64/kernel/vmlinux.lds" "$BUILD_OUT/diagnostics/vmlinux.lds"
+          fi
+          # Collect section data on failure without changing the linker layout.
+          for object in security/selinux/avc.o security/selinux/hooks.o security/selinux/ss/services.o; do
+            if [ -f "$BUILD_OUT/$object" ]; then
+              name=$(printf '%s' "$object" | tr / _)
+              readelf -SWs "$BUILD_OUT/$object" > "$BUILD_OUT/diagnostics/$name.readelf.txt"
+            fi
+          done
+          if [ -f "$BUILD_OUT/vmlinux.o" ]; then
+            readelf -SW "$BUILD_OUT/vmlinux.o" > "$BUILD_OUT/diagnostics/vmlinux-sections.txt"
+            readelf -Ws "$BUILD_OUT/vmlinux.o" |
+              awk '/selinux_enforcing|ss_initialized|__bss|__rtic|_text$|_end$/' > "$BUILD_OUT/diagnostics/rtic-symbols.txt"
           fi
           git status --short > "$BUILD_OUT/diagnostics/source-status.txt"
           git diff --exit-code HEAD -- . > "$BUILD_OUT/diagnostics/source.diff"
