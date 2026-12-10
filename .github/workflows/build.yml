@@ -38,20 +38,16 @@ jobs:
           export PATH="$PWD/clang/bin:$PATH"
           ln -sf /usr/bin/aarch64-linux-gnu-elfedit "$PWD/clang/bin/aarch64-linux-gnu-elfedit"
           [ -e "$PWD/clang/bin/aarch64-linux-gnu-as" ] || ln -sf /usr/bin/aarch64-linux-gnu-as "$PWD/clang/bin/aarch64-linux-gnu-as"
+
+          echo "=== Makefile CLANG block (540-575) ==="
+          sed -n '540,575p' Makefile
+
+          echo "=== Test Clang with -no-integrated-as ==="
+          clang --target=aarch64-linux-gnu --prefix="$PWD/clang/bin/" --gcc-toolchain="$PWD/clang" -no-integrated-as -fstack-protector-strong -c -x c /dev/null -o /dev/null || true
+
+          echo "=== Check KBUILD_CFLAGS via make ==="
           make O=out ARCH=arm64 $DEFCONFIG
-          make -j$(nproc) O=out \
-            ARCH=arm64 \
-            CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
-            HOSTCFLAGS="-fcommon"
+          make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- -p -n prepare-compiler-check 2>/dev/null | grep -E "^(CC|CLANG_FLAGS|KBUILD_CFLAGS) =" || true
             
       - name: Check Output Artifact
         run: |
