@@ -36,6 +36,8 @@ jobs:
       - name: Compile Kernel (Stock Test)
         run: |
           export PATH="$PWD/clang/bin:$PATH"
+          ln -sf /usr/bin/aarch64-linux-gnu-elfedit "$PWD/clang/bin/aarch64-linux-gnu-elfedit"
+          [ -e "$PWD/clang/bin/aarch64-linux-gnu-as" ] || ln -sf /usr/bin/aarch64-linux-gnu-as "$PWD/clang/bin/aarch64-linux-gnu-as"
           make O=out ARCH=arm64 $DEFCONFIG
           make -j$(nproc) O=out \
             ARCH=arm64 \
