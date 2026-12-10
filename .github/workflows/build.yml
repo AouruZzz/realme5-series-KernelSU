@@ -36,10 +36,12 @@ jobs:
       - name: Compile Kernel (Stock Test)
         run: |
           export PATH="$PWD/clang/bin:$PATH"
-          rm -f "$PWD/clang/bin/as"
+          rm -f "$PWD/clang/bin/as" "$PWD/clang/bin/ld"
           ln -sf /usr/bin/aarch64-linux-gnu-elfedit "$PWD/clang/bin/aarch64-linux-gnu-elfedit"
           [ -e "$PWD/clang/bin/aarch64-linux-gnu-as" ] || ln -sf /usr/bin/aarch64-linux-gnu-as "$PWD/clang/bin/aarch64-linux-gnu-as"
+          [ -e "$PWD/clang/bin/aarch64-linux-gnu-ld" ] || ln -sf /usr/bin/aarch64-linux-gnu-ld "$PWD/clang/bin/aarch64-linux-gnu-ld"
           [ -e "$PWD/clang/bin/arm-linux-gnueabi-as" ] || ln -sf /usr/bin/arm-linux-gnueabi-as "$PWD/clang/bin/arm-linux-gnueabi-as"
+          [ -e "$PWD/clang/bin/arm-linux-gnueabi-ld" ] || ln -sf /usr/bin/arm-linux-gnueabi-ld "$PWD/clang/bin/arm-linux-gnueabi-ld"
 
           make O=out ARCH=arm64 $DEFCONFIG
           make -j$(nproc) O=out \
@@ -55,7 +57,7 @@ jobs:
             OBJDUMP=llvm-objdump \
             STRIP=llvm-strip \
             HOSTCFLAGS="-fcommon"
-
+            
       - name: Check Output Artifact
         run: |
           ls -lh out/arch/arm64/boot/
