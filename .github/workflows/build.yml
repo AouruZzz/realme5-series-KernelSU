@@ -109,6 +109,8 @@ jobs:
           make_args=(
             O="$BUILD_OUT"
             ARCH=arm64
+            # Enable verbose modpost diagnostics; retain fatal mismatch checks.
+            CONFIG_DEBUG_SECTION_MISMATCH=y
             CC=clang
             CLANG_TRIPLE=aarch64-linux-gnu-
             CROSS_COMPILE=aarch64-linux-gnu-
@@ -131,6 +133,9 @@ jobs:
               exit 1
             fi
           done
+
+          # Record the make override separately from the stock generated config.
+          printf 'Make override: CONFIG_DEBUG_SECTION_MISMATCH=y\n' >> "$BUILD_OUT/diagnostics/build-info.txt"
 
           # Produce a compressed image and DTBs explicitly. This does not
           # package boot.img or assume that a standalone dtbo.img exists.
