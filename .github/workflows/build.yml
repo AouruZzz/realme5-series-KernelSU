@@ -3,72 +3,174 @@ name: Build RMX2030 Kernel
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 120
 
     env:
       ARCH: arm64
       SUBARCH: arm64
-      DEFCONFIG: vendor/trinket-perf_defconfig
+      DEFCONFIG: vendor/trinket_oppo/trinket-perf_defconfig
+      BUILD_OUT: ${{ github.workspace }}/out
+      TOOLCHAIN_DIR: ${{ github.workspace }}/toolchains/clang
+      CLANG_COMMIT: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: stock/android/kernel/msm-4.14
 
     steps:
       - name: Free Disk Space
+        working-directory: ${{ github.workspace }}
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
 
-      - name: Checkout Kernel Source
+      - name: Checkout Stock Kernel Source
+        id: checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          # Four directory levels let init/main.c's five ../ components
+          # resolve the external vendor directory inside GITHUB_WORKSPACE.
+          path: stock/android/kernel/msm-4.14
+          persist-credentials: false
 
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex \
+          sudo apt-get install -y bc bison build-essential curl flex \
             libssl-dev libncurses5-dev libtinfo5 python2 python3 unzip zip cpio \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-      - name: Download Proton Clang Toolchain
+      - name: Prepare Stock Vendor Header Layout
         run: |
-          git clone --depth=1 https://github.com/kdrag0n/proton-clang.git clang
+          set -euo pipefail
+          kernel_version=$(awk '/^(VERSION|PATCHLEVEL|SUBLEVEL) =/ {print $3}' Makefile | paste -sd .)
+          test "$kernel_version" = 4.14.117
+          test -f "arch/arm64/configs/$DEFCONFIG"
 
-      - name: Compile Kernel (Stock Test)
+          # Provide the original include path without editing kernel files.
+          phoenix_source="$PWD/drivers/soc/oppo/oppo_phoenix"
+          phoenix_parent="$GITHUB_WORKSPACE/vendor/oppo/oppo_phoenix/kernel"
+          test -s "$phoenix_source/oppo_phoenix.h"
+          mkdir -p "$phoenix_parent" "$BUILD_OUT/diagnostics"
+          ln -s "$phoenix_source" "$phoenix_parent/oppo_phoenix"
+
+          expected_header="$PWD/init/../../../../../vendor/oppo/oppo_phoenix/kernel/oppo_phoenix/oppo_phoenix.h"
+          test -r "$expected_header"
+          test "$(realpath "$expected_header")" = "$phoenix_source/oppo_phoenix.h"
+          {
+            printf 'Kernel version: %s\n' "$kernel_version"
+            printf 'Kernel commit: %s\n' "$(git rev-parse HEAD)"
+            printf 'Defconfig: %s\n' "$DEFCONFIG"
+            printf 'Phoenix header: %s\n' "$(realpath "$expected_header")"
+          } | tee "$BUILD_OUT/diagnostics/build-info.txt"
+
+      - name: Prepare Pinned Proton Clang Toolchain
         run: |
-          export PATH="$PWD/clang/bin:$PATH"
-          rm -f "$PWD/clang/bin/as" "$PWD/clang/bin/ld"
-          ln -sf /usr/bin/aarch64-linux-gnu-elfedit "$PWD/clang/bin/aarch64-linux-gnu-elfedit"
-          [ -e "$PWD/clang/bin/aarch64-linux-gnu-as" ] || ln -sf /usr/bin/aarch64-linux-gnu-as "$PWD/clang/bin/aarch64-linux-gnu-as"
-          [ -e "$PWD/clang/bin/aarch64-linux-gnu-ld" ] || ln -sf /usr/bin/aarch64-linux-gnu-ld "$PWD/clang/bin/aarch64-linux-gnu-ld"
-          [ -e "$PWD/clang/bin/arm-linux-gnueabi-as" ] || ln -sf /usr/bin/arm-linux-gnueabi-as "$PWD/clang/bin/arm-linux-gnueabi-as"
-          [ -e "$PWD/clang/bin/arm-linux-gnueabi-ld" ] || ln -sf /usr/bin/arm-linux-gnueabi-ld "$PWD/clang/bin/arm-linux-gnueabi-ld"
+          set -euo pipefail
+          mkdir -p "$TOOLCHAIN_DIR"
+          git -C "$TOOLCHAIN_DIR" init
+          git -C "$TOOLCHAIN_DIR" remote add origin https://github.com/kdrag0n/proton-clang.git
+          git -C "$TOOLCHAIN_DIR" fetch --depth=1 origin "$CLANG_COMMIT"
+          git -C "$TOOLCHAIN_DIR" checkout --detach FETCH_HEAD
+          test "$(git -C "$TOOLCHAIN_DIR" rev-parse HEAD)" = "$CLANG_COMMIT"
 
-          make O=out ARCH=arm64 $DEFCONFIG
-          make -j$(nproc) O=out \
-            ARCH=arm64 \
-            CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
-            HOSTCFLAGS="-fcommon"
-            
-      - name: Check Output Artifact
+          # This 4.14 tree uses Clang with external GNU assembler tools.
+          # vDSO links through Clang, so avoid Proton's x86-only ld/as.
+          rm -f "$TOOLCHAIN_DIR/bin/as" "$TOOLCHAIN_DIR/bin/ld"
+          ln -sf /usr/bin/aarch64-linux-gnu-elfedit "$TOOLCHAIN_DIR/bin/aarch64-linux-gnu-elfedit"
+          for prefix in aarch64-linux-gnu arm-linux-gnueabi; do
+            for tool in as ld; do
+              test -x "/usr/bin/$prefix-$tool"
+              if [ ! -e "$TOOLCHAIN_DIR/bin/$prefix-$tool" ]; then
+                ln -sf "/usr/bin/$prefix-$tool" "$TOOLCHAIN_DIR/bin/$prefix-$tool"
+              fi
+            done
+          done
+          printf '%s\n' "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
+          {
+            printf 'Proton Clang commit: %s\n' "$CLANG_COMMIT"
+            "$TOOLCHAIN_DIR/bin/clang" --version
+            "$TOOLCHAIN_DIR/bin/ld.lld" --version
+            /usr/bin/aarch64-linux-gnu-as --version
+            /usr/bin/aarch64-linux-gnu-ld --version
+            gcc --version
+          } >> "$BUILD_OUT/diagnostics/build-info.txt"
+
+      - name: Configure and Compile Stock Kernel
         run: |
-          ls -lh out/arch/arm64/boot/
+          set -euo pipefail
+          make_args=(
+            O="$BUILD_OUT"
+            ARCH=arm64
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            "HOSTCC=gcc -fcommon"
+            # Keep the stock function definitions and report prototype warnings.
+            KCFLAGS=-Wno-error=strict-prototypes
+          )
+          make "${make_args[@]}" "$DEFCONFIG" 2>&1 | tee "$BUILD_OUT/diagnostics/config.log"
+          cp "$BUILD_OUT/.config" "$BUILD_OUT/diagnostics/kernel.config"
+          for symbol in OPPO_CHARGER OPPO_SM6125Q_CHARGER OPPO_SHORT_USERSPACE; do
+            if ! grep -qx "CONFIG_$symbol=y" "$BUILD_OUT/.config"; then
+              printf '::error::Required vendor setting CONFIG_%s=y was not retained\n' "$symbol"
+              exit 1
+            fi
+          done
 
-      - name: Upload Kernel Image
+          # Produce a compressed image and DTBs explicitly. This does not
+          # package boot.img or assume that a standalone dtbo.img exists.
+          make -j"$(nproc)" "${make_args[@]}" Image.gz dtbs 2>&1 | tee "$BUILD_OUT/diagnostics/build.log"
+
+      - name: Verify Stock Source and Collect Diagnostics
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$BUILD_OUT/diagnostics"
+          if [ -f "$BUILD_OUT/.config" ]; then
+            cp "$BUILD_OUT/.config" "$BUILD_OUT/diagnostics/kernel.config"
+          fi
+          git status --short > "$BUILD_OUT/diagnostics/source-status.txt"
+          git diff --exit-code HEAD -- . > "$BUILD_OUT/diagnostics/source.diff"
+
+      - name: Validate Kernel Outputs
+        run: |
+          set -euo pipefail
+          test -s "$BUILD_OUT/arch/arm64/boot/Image.gz"
+          gzip -t "$BUILD_OUT/arch/arm64/boot/Image.gz"
+          find "$BUILD_OUT/arch/arm64/boot/dts" -type f -name '*.dtb' -size +0c -print -quit | grep -q .
+          ls -lh "$BUILD_OUT/arch/arm64/boot/Image.gz"
+
+      - name: Upload Stock Kernel Outputs
         uses: actions/upload-artifact@v4
         with:
-          name: rmx2030-stock-kernel
+          name: rmx2030-stock-kernel-${{ github.run_number }}
           path: |
-            out/arch/arm64/boot/Image.gz-dtb
             out/arch/arm64/boot/Image.gz
-            out/arch/arm64/boot/dtbo.img
+            out/arch/arm64/boot/dts/**/*.dtb
+            out/arch/arm64/boot/dts/**/*.dtbo
           retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload Build Diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmx2030-stock-diagnostics-${{ github.run_number }}
+          path: out/diagnostics/
+          retention-days: 7
           if-no-files-found: warn
