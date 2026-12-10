@@ -26,7 +26,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential ccache curl flex \
-            libssl-dev libncurses5-dev libtinfo5 python2 python3 unzip zip cpio
+            libssl-dev libncurses5-dev libtinfo5 python2 python3 unzip zip cpio \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
       - name: Download Proton Clang Toolchain
         run: |
@@ -35,12 +36,7 @@ jobs:
       - name: Compile Kernel (Stock Test)
         run: |
           export PATH="$PWD/clang/bin:$PATH"
-          echo "=== Check CLANG_TRIPLE in Makefile ==="
-          grep -n "CLANG_TRIPLE\|--target" Makefile || true
-          echo "=== Test Clang ARM64 directly ==="
-          clang --target=aarch64-linux-gnu -fstack-protector-strong -c -x c /dev/null -o /dev/null
-          echo "=== Start Build ==="
-          make O=out ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- $DEFCONFIG
+          make O=out ARCH=arm64 $DEFCONFIG
           make -j$(nproc) O=out \
             ARCH=arm64 \
             CC=clang \
