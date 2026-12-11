@@ -100,6 +100,7 @@ jobs:
             "$TOOLCHAIN_DIR/bin/ld.lld" --version
             /usr/bin/aarch64-linux-gnu-as --version
             /usr/bin/aarch64-linux-gnu-ld --version
+            /usr/bin/aarch64-linux-gnu-objcopy --version
             gcc --version
           } >> "$BUILD_OUT/diagnostics/build-info.txt"
 
@@ -276,7 +277,8 @@ jobs:
             "GENKSYMS=$GITHUB_WORKSPACE/ci-tools/genksyms-compat"
             AR=llvm-ar
             NM=llvm-nm
-            OBJCOPY=llvm-objcopy
+            # Match the final GNU BFD ELF producer for Image conversion.
+            OBJCOPY=/usr/bin/aarch64-linux-gnu-objcopy
             OBJDUMP=llvm-objdump
             STRIP=llvm-strip
             "HOSTCC=gcc -fcommon"
@@ -298,6 +300,8 @@ jobs:
           # Produce a compressed image and DTBs explicitly. This does not
           # package boot.img or assume that a standalone dtbo.img exists.
           test -x /usr/bin/aarch64-linux-gnu-ld
+          test -x /usr/bin/aarch64-linux-gnu-objcopy
+          printf 'Image converter: /usr/bin/aarch64-linux-gnu-objcopy\n' >> "$BUILD_OUT/diagnostics/build-info.txt"
           printf 'Final linker: /usr/bin/aarch64-linux-gnu-ld\nGenksyms: stock parser with static-helper input normalization\n' >> "$BUILD_OUT/diagnostics/build-info.txt"
 
           # Verify CRC generation before attempting the full kernel link.
@@ -327,6 +331,11 @@ jobs:
               readelf -SWs "$BUILD_OUT/$object" > "$BUILD_OUT/diagnostics/$name.readelf.txt"
             fi
           done
+          if [ -f "$BUILD_OUT/vmlinux" ]; then
+            if ! readelf -hSW "$BUILD_OUT/vmlinux" > "$BUILD_OUT/diagnostics/final-vmlinux-elf.txt" 2>&1; then
+              printf 'readelf reported an ELF diagnostic error\n' >> "$BUILD_OUT/diagnostics/final-vmlinux-elf.txt"
+            fi
+          fi
           if [ -f "$BUILD_OUT/vmlinux.o" ]; then
             readelf -SW "$BUILD_OUT/vmlinux.o" > "$BUILD_OUT/diagnostics/vmlinux-sections.txt"
             readelf -Ws "$BUILD_OUT/vmlinux.o" |
