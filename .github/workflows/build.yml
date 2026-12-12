@@ -5,13 +5,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Stock build or ABI diagnostics (abi-inode is unsafe for deployment)
+        description: Stock build or ABI diagnostics (abi-inode and abi-trust are diagnostic only)
         type: choice
         default: abi-compare
         options:
           - abi-compare
           - abi-flags
           - abi-inode
+          - abi-trust
           - stock
 
 permissions:
@@ -650,7 +651,7 @@ jobs:
           fi
 
       - name: Prepare isolated C.63 inode experiment
-        if: inputs.mode == 'abi-inode'
+        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust'
         run: |
           set -euo pipefail
           echo '::warning::Diagnostic only. This experiment restores legacy futex lifetime behavior. Do not deploy.'
@@ -749,8 +750,53 @@ jobs:
           git diff --stat HEAD | tee "$BUILD_OUT/diagnostics/inode-changes.txt"
           echo "TRIAL_DIR=$trial" >> "$GITHUB_ENV"
 
+      - name: Pin the RMX2030 C.63 public module certificate
+        if: inputs.mode == 'abi-trust'
+        run: |
+          set -euo pipefail
+          # Public X.509 only, extracted from the active RMX2030EX_11_C.63 Image.
+          # Never place the generated Kbuild signing key in the diagnostics directory.
+          pem="$GITHUB_WORKSPACE/ci-tools/c63-public.pem"
+          cat > "$pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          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
+          CX4=
+          -----END CERTIFICATE-----
+          CERT
+          openssl x509 -in "$pem" -outform DER -out "$BUILD_OUT/c63-public.der"
+          echo "f94f76f375cf200f88c5e72aaba5d8e4d939401f4859b7d004847831a7f23588  $BUILD_OUT/c63-public.der" | sha256sum -c -
+          openssl verify -check_ss_sig -CAfile "$pem" "$pem"
+          echo "C63_PUBLIC_PEM=$pem" >> "$GITHUB_ENV"
+
       - name: Configure and compile full kernel
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -762,6 +808,11 @@ jobs:
           fi
           "$compiler" --version >> "$BUILD_OUT/diagnostics/build-info.txt"
           make_args+=("O=$BUILD_OUT" "CC=$compiler" "GENKSYMS=$GITHUB_WORKSPACE/ci-tools/genksyms-compat")
+          # Pass the PEM as an additional Kbuild certificate without editing .config.
+          if [[ -n "${C63_PUBLIC_PEM:-}" ]]; then
+            test -s "$C63_PUBLIC_PEM"
+            make_args+=("CONFIG_SYSTEM_TRUSTED_KEYS=\"$C63_PUBLIC_PEM\"")
+          fi
           declare -p make_args compiler > "$GITHUB_WORKSPACE/ci-tools/full-args.sh"
           mkdir -p "$BUILD_OUT/arch/arm64/boot/dts"
           make "${make_args[@]}" "$DEFCONFIG" 2>&1 | tee "$BUILD_OUT/diagnostics/config.log"
@@ -791,7 +842,7 @@ jobs:
           make -j"$(nproc)" "${make_args[@]}" Image.gz 2>&1 | tee -a "$BUILD_OUT/diagnostics/build.log"
 
       - name: Record kernel ABI and compare with RMX2030 C.63
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
@@ -851,8 +902,58 @@ jobs:
             echo '::warning::Kernel export CRCs differ from C.63. See abi-report.txt before device testing.'
           fi
 
+      - name: Verify both public certificates in the final ARM64 Image
+        if: inputs.mode == 'abi-trust'
+        run: |
+          set -euo pipefail
+          cd "$BUILD_OUT"
+          for symbol in MODULE_SIG MODULE_SIG_FORCE SYSTEM_TRUSTED_KEYRING MODULE_SIG_SHA512; do
+            grep -qx "CONFIG_$symbol=y" .config
+            grep -qx "#define CONFIG_$symbol 1" include/generated/autoconf.h
+          done
+          python3 - <<'TRUST' | tee diagnostics/trust-summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+          import gzip
+          import re
+          import subprocess
+          from hashlib import sha256
+          from pathlib import Path
+
+          def check(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          vendor = Path("certs/x509_certificate_list").read_bytes()
+          build = Path("certs/signing_key.x509").read_bytes()
+          check(sha256(vendor).hexdigest() == "f94f76f375cf200f88c5e72aaba5d8e4d939401f4859b7d004847831a7f23588", "C.63 certificate missing or changed")
+          def public_key(der):
+              return subprocess.check_output(["openssl", "x509", "-inform", "DER", "-noout", "-pubkey"], input=der)
+          check(public_key(build) != public_key(vendor), "Expected an independent Kbuild signing key")
+          # system_certificates.S emits the build cert first, then the additional DER
+          # list. Its 64-bit length excludes alignment padding before the size symbol.
+          link = Path("diagnostics/link-vmlinux.map").read_text()
+          def address(name):
+              hits = re.findall(r"^[ \t]*(0x[0-9a-fA-F]+)[ \t]+" + name + r"(?: = \.)?[ \t]*$", link, re.M)
+              check(len(hits) == 1, f"Expected one linker symbol for {name}")
+              return int(hits[0], 16)
+
+          image = gzip.decompress(Path("arch/arm64/boot/Image.gz").read_bytes())
+          base = address("_text")
+          start = address("system_certificate_list") - base
+          end = address("system_certificate_list_size") - base
+          check(0 <= start < end <= len(image) - 8, "Certificate symbols outside Image")
+          size = int.from_bytes(image[end:end+8], "little")
+          check(size == len(build) + len(vendor) and start + size <= end, "Unexpected certificate list length")
+          check(image[start:start+size] == build + vendor, "Final Image certificate list differs from Kbuild inputs")
+          print("### RMX2030 C.63 trusted certificates")
+          print(f"- Verified two certificates in Image.gz ({size} DER bytes)")
+          print(f"- Vendor SHA-256 `{sha256(vendor).hexdigest()}`")
+          print(f"- Kbuild SHA-256 `{sha256(build).hexdigest()}`")
+          print("- CONFIG_MODULE_SIG_FORCE=y. Runtime key loading and module insertion remain untested.")
+          print("- Diagnostic only. Legacy futex behavior. Do not flash.")
+          TRUST
+
       - name: Check inode DWARF and all C.63 CRCs
-        if: inputs.mode == 'abi-inode'
+        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust'
         env:
           # Reference data only, never passed to Kbuild or genksyms.
           C63_CRC_BASE64: |
@@ -1527,7 +1628,7 @@ jobs:
           CRC
 
       - name: Build and verify RMX2030 19743 base DTB and overlay
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -1582,7 +1683,7 @@ jobs:
           test ! -s "$BUILD_OUT/diagnostics/source-status.txt"
 
       - name: Validate Kernel Outputs
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           test -s "$BUILD_OUT/arch/arm64/boot/Image.gz"
@@ -1607,7 +1708,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rmx2030-${{ inputs.mode == 'abi-inode' && 'abi-inode' || 'stock' }}-diagnostics-${{ github.run_number }}
+          name: rmx2030-${{ (inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust') && inputs.mode || 'stock' }}-diagnostics-${{ github.run_number }}
           path: out/diagnostics/
           retention-days: 7
           if-no-files-found: warn
