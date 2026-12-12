@@ -5,11 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Compare ABI first or reproduce the full stock build
+        description: Compare compilers, isolate flags, or reproduce the stock build
         type: choice
         default: abi-compare
         options:
           - abi-compare
+          - abi-flags
           - stock
 
 permissions:
@@ -313,9 +314,11 @@ jobs:
           SHA
           ./bin/clang-8 --version
 
-      - name: Compare stock ABI with Proton 13 and AOSP 8
+      - name: Compare C.63 ABI samples
         id: abi
-        if: inputs.mode == 'abi-compare'
+        if: inputs.mode == 'abi-compare' || inputs.mode == 'abi-flags'
+        env:
+          ABI_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -336,11 +339,34 @@ jobs:
           CAPTURE
           chmod +x "$capture"
 
+          # Only alter the preprocessor call feeding genksyms. Keep Kbuild preparation
+          # and generated headers intact. Never forward probe flags to an Image build.
+          cpp="$GITHUB_WORKSPACE/ci-tools/probe-cpp"
+          cat > "$cpp" <<'CPP'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "${1:-}" == -D__GENKSYMS__ ]]; then
+            unit=$(basename "${!#}" .c)
+            flags=()
+            if [[ -n "$ABI_FLAG" ]]; then flags+=("$ABI_FLAG"); fi
+            printf '%q ' "$CC" -E "$@" "${flags[@]}" > "$ABI_DIR/$unit.command"
+            "$CC" -E "$@" "${flags[@]}"
+            touch "$ABI_DIR/$unit.cpp-ok"
+          else
+            exec "$CC" -E "$@"
+          fi
+          CPP
+          chmod +x "$cpp"
+
           probe() {
             local out="$BUILD_OUT/probes/$1" cc="$2"
-            export ABI_DIR="$report/$1"
+            export ABI_DIR="$report/$1" ABI_FLAG="${3:-}"
             mkdir -p "$out" "$ABI_DIR"
             local args=("${make_args[@]}" "O=$out" "CC=$cc" "GENKSYMS=$capture")
+            if [[ "$ABI_MODE" == abi-flags ]]; then
+              args+=("CPP=$cpp")
+              printf '%s\n' "$ABI_FLAG" > "$ABI_DIR/flag.txt"
+            fi
             "$cc" --version | tee "$ABI_DIR/compiler.txt"
             "$cc" --target=aarch64-linux-gnu -dM -E -x c /dev/null | LC_ALL=C sort > "$ABI_DIR/macros.txt"
             make "${args[@]}" "$DEFCONFIG" > "$ABI_DIR/config.log" 2>&1 || { cat "$ABI_DIR/config.log"; return 1; }
@@ -350,17 +376,31 @@ jobs:
             echo "$CONFIG_SHA  $ABI_DIR/kernel.config" | sha256sum --check --strict
             cp "$out/kernel/module.symtypes" "$out/net/core/skbuff.symtypes" "$ABI_DIR/"
             for unit in module skbuff; do
+              if [[ "$ABI_MODE" == abi-flags ]]; then test -f "$ABI_DIR/$unit.cpp-ok"; fi
               test -s "$ABI_DIR/$unit.i"
               test -s "$ABI_DIR/$unit.symtypes"
               test -s "$ABI_DIR/$unit.crcs"
             done
           }
           probe proton13 "$TOOLCHAIN_DIR/bin/clang"
-          probe aosp8 "$GITHUB_WORKSPACE/toolchains/aosp8/bin/clang-8"
-          cd "$report"
-          for file in macros.txt module.symtypes skbuff.symtypes module.i skbuff.i; do
-            diff -u "proton13/$file" "aosp8/$file" > "$file.diff" || test "$?" = 1
-          done
+          if [[ "$ABI_MODE" == abi-flags ]]; then
+            for flag in -DCONFIG_OPPO_SPECIAL_BUILD -UVENDOR_EDIT -UODM_WT_EDIT \
+                        -UCONFIG_CONFIDENTIAL_EUCLID_VERSION -UCC_HAVE_ASM_GOTO -UCONFIG_AS_LSE; do
+              probe "flag-${flag:1}" "$TOOLCHAIN_DIR/bin/clang" "$flag"
+            done
+            cd "$report"
+            for case_dir in flag-*; do
+              for file in module.symtypes skbuff.symtypes module.i skbuff.i; do
+                diff -u "proton13/$file" "$case_dir/$file" > "$case_dir/$file.diff" || test "$?" = 1
+              done
+            done
+          else
+            probe aosp8 "$GITHUB_WORKSPACE/toolchains/aosp8/bin/clang-8"
+            cd "$report"
+            for file in macros.txt module.symtypes skbuff.symtypes module.i skbuff.i; do
+              diff -u "proton13/$file" "aosp8/$file" > "$file.diff" || test "$?" = 1
+            done
+          fi
 
           # C.63 kernel export CRCs for kernel/module.c and net/core/skbuff.c.
           # Derived from the active ARM64 Image, SHA-256 9c17a774a3f279f4666e89a4abba29ba581276d47c2d9cdaf6ae6682f96f4724.
@@ -495,6 +535,9 @@ jobs:
               symbols = {}
               for unit, count in (("module", 19), ("skbuff", 97)):
                   rows = (Path(directory) / (unit + ".crcs")).read_text().splitlines()
+                  # Removing VENDOR_EDIT also removes skb_save_cb and skb_restore_cb.
+                  if directory == "flag-UVENDOR_EDIT" and unit == "skbuff":
+                      count -= 2
                   if len(rows) != count:
                       raise SystemExit(f"Unexpected export count for {directory}/{unit}")
                   for line in rows:
@@ -502,14 +545,72 @@ jobs:
                       if not match or match[1] in symbols:
                           raise SystemExit(f"Invalid or duplicate CRC: {line}")
                       symbols[match[1]] = match[2]
-              if symbols.keys() != reference.keys():
+              expected = set(reference)
+              if directory == "flag-UVENDOR_EDIT":
+                  expected -= {"skb_save_cb", "skb_restore_cb"}
+              if symbols.keys() != expected:
                   raise SystemExit(f"Unexpected export names in {directory}")
               return symbols
 
           baseline = read_probe("proton13")
-          candidate = read_probe("aosp8")
           def matches(crcs):
-              return sum(crcs[k] == v for k, v in reference.items())
+              return sum(crcs.get(k) == v for k, v in reference.items())
+
+          if os.environ["ABI_MODE"] == "abi-flags":
+              cases = ["proton13"] + sorted(p.name for p in Path(".").glob("flag-*") if p.is_dir())
+              if len(cases) != 7:
+                  raise SystemExit("Incomplete flag experiment")
+              results = {case: read_probe(case) for case in cases}
+              with Path("comparison.tsv").open("w") as report:
+                  print("symbol", "C.63", *cases, sep="\t", file=report)
+                  for k, v in reference.items():
+                      print(k, v, *(r.get(k, "absent") for r in results.values()), sep="\t", file=report)
+              def types(case, unit):
+                  lines = (Path(case) / (unit + ".symtypes")).read_text().splitlines()
+                  return {row[0]: row[1:] for row in map(str.split, lines) if row}
+
+              # Trace genksyms references within each translation unit separately.
+              def dependencies(defs, symbol):
+                  seen, todo = set(), [symbol]
+                  while todo:
+                      key = todo.pop()
+                      if key not in seen:
+                          seen.add(key)
+                          todo.extend(t for t in defs[key] if "#" in t and t in defs)
+                  return seen - {symbol}
+
+              different, equal = [], []
+              units = ("module", "skbuff")
+              for unit in units:
+                  defs = types("proton13", unit)
+                  for key in defs.keys() & baseline.keys():
+                      group = equal if baseline[key] == reference[key] else different
+                      group.append(dependencies(defs, key))
+              shared = set.intersection(*different) - set().union(*equal) if different else set()
+              Path("shared-types.txt").write_text("".join(key + "\n" for key in sorted(shared)))
+              with Path("changed-types.tsv").open("w") as changes:
+                  print("case", "unit", "declaration", "shared", sep="\t", file=changes)
+                  for unit in units:
+                      stock = types("proton13", unit)
+                      for case in cases[1:]:
+                          test = types(case, unit)
+                          for key in sorted(stock.keys() | test.keys()):
+                              if stock.get(key) != test.get(key):
+                                  print(case, unit, key, key in shared, sep="\t", file=changes)
+              print("### RMX2030 C.63 single-flag ABI probes\n")
+              print("| Flag | module_layout | __alloc_skb | Matched | Changed | Missing |")
+              print("|---|---|---|---:|---:|---:|")
+              for case, data in results.items():
+                  flag = (Path(case) / "flag.txt").read_text().strip() or "Proton 13 baseline"
+                  changed = sum(v != baseline[k] for k, v in data.items())
+                  print(f"| `{flag}` | `0x{data['module_layout']}` | `0x{data['__alloc_skb']}` | "
+                        f"{matches(data)}/116 | {changed} | {len(reference)-len(data)} |")
+              print("\nDiagnostics only. Changes are relative to Proton 13. Missing exports count as unmatched.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("full=false", file=output)
+              raise SystemExit(0)
+
+          candidate = read_probe("aosp8")
 
           with Path("comparison.tsv").open("w") as report:
               print("symbol", "C.63", "Proton13", "AOSP8", sep="\t", file=report)
