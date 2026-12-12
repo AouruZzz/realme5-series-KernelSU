@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Stock build or ABI diagnostics (abi-inode and abi-trust are diagnostic only)
+        description: Stock build or diagnostics (abi-rtic audits stock without MPGen installation)
         type: choice
         default: abi-compare
         options:
@@ -13,6 +13,7 @@ on:
           - abi-flags
           - abi-inode
           - abi-trust
+          - abi-rtic
           - stock
 
 permissions:
@@ -796,7 +797,7 @@ jobs:
           echo "C63_PUBLIC_PEM=$pem" >> "$GITHUB_ENV"
 
       - name: Configure and compile full kernel
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -842,7 +843,7 @@ jobs:
           make -j"$(nproc)" "${make_args[@]}" Image.gz 2>&1 | tee -a "$BUILD_OUT/diagnostics/build.log"
 
       - name: Record kernel ABI and compare with RMX2030 C.63
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
@@ -1628,7 +1629,7 @@ jobs:
           CRC
 
       - name: Build and verify RMX2030 19743 base DTB and overlay
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -1683,7 +1684,7 @@ jobs:
           test ! -s "$BUILD_OUT/diagnostics/source-status.txt"
 
       - name: Validate Kernel Outputs
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           test -s "$BUILD_OUT/arch/arm64/boot/Image.gz"
@@ -1691,6 +1692,121 @@ jobs:
           test -s "$BUILD_OUT/arch/arm64/boot/dts/19631/trinket-19743.dtb"
           test -s "$BUILD_OUT/arch/arm64/boot/dts/19631/trinket-idp-overlay-19743.dtbo"
           ls -lh "$BUILD_OUT/arch/arm64/boot/Image.gz"
+
+      - name: Audit RTIC metadata against RMX2030 C.63
+        if: inputs.mode == 'abi-rtic'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import gzip
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+          import shlex
+          import shutil
+          import struct
+          import subprocess
+
+          out = Path(os.environ["BUILD_OUT"])
+          diag = out / "diagnostics"
+          link = (diag / "link-vmlinux.map").read_text()
+          commands = (diag / "final-link-commands.log").read_text().splitlines()
+          image = gzip.decompress((out / "arch/arm64/boot/Image.gz").read_bytes())
+          if image[56:60] != b"ARM\x64":
+              raise SystemExit("Invalid ARM64 Image")
+          if not link.strip() or not any(re.search(r" -o (?:\S*/)?vmlinux ", c) for c in commands):
+              raise SystemExit("Missing final link evidence")
+
+          def symbol(name):
+              match = re.search(r"^\s*(0x[0-9a-fA-F]+)\s+" + re.escape(name) + r"(?:\s|$)", link, re.M)
+              return int(match[1], 16) if match else None
+
+          def present(path):
+              return path.is_file() and path.stat().st_size > 0
+
+          def check(ok):
+              return "PASS" if ok else "FAIL"
+
+          # Observe configuration only. Never execute an MPGen command from the environment.
+          cmd = os.getenv("RTIC_MPGEN")
+          argv = shlex.split(cmd or "")
+          generator = "UNSET" if cmd is None else "EMPTY"
+          if argv:
+              generator = "COMMAND FOUND (unverified)" if shutil.which(argv[0]) else "COMMAND MISSING"
+
+          start, end = map(symbol, ("__bss_rtic_start", "__bss_rtic_end"))
+          lo, hi = map(symbol, ("__bss_start", "__bss_stop"))
+          variables = list(map(symbol, ("selinux_enforcing", "ss_initialized")))
+          bounds = None not in (start, end, lo, hi) and lo <= start < end <= hi
+          aligned = bounds and start % 4096 == end % 4096 == 0
+          layout = bounds and all(x is not None and start <= x < end for x in variables)
+          linked = bool(re.search(r"(?<![\w.-])rtic_mp\.o(?:\s|$|\()", link))
+          obj = present(out / "rtic_mp.o")
+          dts = present(out / "rtic_mp.dts")
+          dtb = out / "rtic_mp.dtb"
+          marker = b"--==!!!RTIC MP!!!==--\0"
+          hits = [m.start() for m in re.finditer(re.escape(marker), image)]
+          vendor = ("2.7.6d284e.30", 30, 3)
+          identity = None
+          if len(hits) == 1 and hits[0] + 44 <= len(image):
+              pos = hits[0]
+              major, minor = struct.unpack_from("<HH", image, pos + 24)
+              version = image[pos+28:pos+44].split(b"\0", 1)[0].decode("ascii", "replace")
+              if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9a-f]{6}\.[0-9]+", version):
+                  identity = (version, major, minor)
+
+          def prop(name):
+              raw = subprocess.check_output(["fdtget", "-t", "bx", str(dtb), "/", name], text=True)
+              return bytes(int(x, 16) for x in raw.split())
+
+          binding = "MISSING"
+          size = None
+          if dtb.exists():
+              binding = "INVALID"
+              if present(dtb):
+                  try:
+                      addr, offset, size, digest = struct.unpack("<QQI32s", prop("MP_DATA"))
+                      if (prop("qcom,rtic-id") == bytes.fromhex("00000001")
+                              and hits == [offset] and 44 <= size <= len(image) - offset
+                              and symbol("_text") == addr - offset
+                              and hashlib.sha256(image[offset:offset+size]).digest() == digest):
+                          binding = "PASS"
+                  except (ValueError, struct.error, subprocess.CalledProcessError):
+                      pass
+
+          matched = identity == vendor and size == 1368
+          complete = layout and aligned and linked and obj and binding == "PASS" and matched
+          status = "STATIC CHECKS PASS" if complete else "INCOMPLETE"
+          rows = [
+              ("Stock kernel compilation", "PASS"),
+              ("RTIC BSS bounds and SELinux symbols", check(layout)),
+              ("RTIC page alignment", check(aligned)),
+              ("RTIC_MPGEN", generator),
+              ("rtic_mp.o on disk", "PRESENT" if obj else "MISSING"),
+              ("rtic_mp.o in final link map", "PRESENT" if linked else "MISSING"),
+              ("Image MP markers", len(hits)),
+              ("Image MPGen / interface", "%s / %d.%d" % identity if identity else "UNVERIFIED"),
+              ("rtic_mp.dts", "PRESENT" if dts else "MISSING"),
+              ("rtic_mp.dtb binding to Image", binding),
+              ("MP bytes", size if size is not None else "UNVERIFIED"),
+              ("Vendor MPGen / interface / bytes", "2.7.6d284e.30 / 30.3 / 1368"),
+              ("Vendor version and size", check(matched) if identity and size is not None else "UNVERIFIED"),
+              ("RTIC audit", status),
+              ("Device boot and runtime compatibility", "NOT TESTED"),
+          ]
+          report = "### RMX2030 C.63 RTIC audit\n\n| Check | Result |\n|---|---|\n"
+          report += "".join(f"| {k} | {v} |\n" for k, v in rows)
+          report += "\nDiagnostic only. No boot image or packaging test. Do not flash.\n"
+          (diag / "rtic-audit.md").write_text(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(report)
+          print(report)
+          if not complete:
+              print("::warning::RTIC audit incomplete. Build success does not establish RTIC compatibility.")
+          if not layout or not aligned or binding == "INVALID":
+              raise SystemExit("Invalid RTIC layout or inconsistent RTIC DTB")
+          PY
 
       - name: Upload Stock Kernel Outputs
         if: inputs.mode == 'stock' || steps.abi.outputs.full == 'true'
@@ -1708,7 +1824,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rmx2030-${{ (inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust') && inputs.mode || 'stock' }}-diagnostics-${{ github.run_number }}
+          name: rmx2030-${{ (inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust') && inputs.mode || 'stock' }}-diagnostics-${{ github.run_number }}
           path: out/diagnostics/
           retention-days: 7
           if-no-files-found: warn
