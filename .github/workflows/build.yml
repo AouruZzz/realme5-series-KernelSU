@@ -45,7 +45,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential curl flex \
             libssl-dev libncurses5-dev libtinfo5 python2 python3 unzip zip cpio \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi device-tree-compiler
 
       - name: Prepare Stock Vendor Header Layout
         run: |
@@ -143,6 +143,9 @@ jobs:
               [str(out / "scripts/genksyms/genksyms"), *sys.argv[1:]],
               input=data, stdout=subprocess.PIPE,
           )
+          # Capture the actual preprocessor input used for the module ABI check.
+          if b"__crc_module_layout =" in result.stdout:
+              (diagnostics / "module-layout.genksyms.i").write_bytes(data)
           if affected:
               (diagnostics / "gsi-genksyms.crcs").write_bytes(result.stdout)
               # A separate diagnostic pass keeps -w from changing build behavior.
@@ -297,8 +300,8 @@ jobs:
           # Record the make override separately from the stock generated config.
           printf 'Make overrides: CONFIG_DEBUG_SECTION_MISMATCH=y CONFIG_SECTION_MISMATCH_WARN_ONLY=y\n' >> "$BUILD_OUT/diagnostics/build-info.txt"
 
-          # Produce a compressed image and DTBs explicitly. This does not
-          # package boot.img or assume that a standalone dtbo.img exists.
+          # Reuse the same compiler and linker settings in the separate DT build.
+          declare -p make_args > "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
           test -x /usr/bin/aarch64-linux-gnu-ld
           test -x /usr/bin/aarch64-linux-gnu-objcopy
           printf 'Image converter: /usr/bin/aarch64-linux-gnu-objcopy\n' >> "$BUILD_OUT/diagnostics/build-info.txt"
@@ -311,7 +314,86 @@ jobs:
             printf '::error::GSI export CRC is still undefined; inspect genksyms diagnostics\n'
             exit 1
           fi
-          make -j"$(nproc)" "${make_args[@]}" Image.gz dtbs 2>&1 | tee -a "$BUILD_OUT/diagnostics/build.log"
+          make -j"$(nproc)" "${make_args[@]}" Image.gz 2>&1 | tee -a "$BUILD_OUT/diagnostics/build.log"
+
+      - name: Record kernel ABI and compare with RMX2030 C.63
+        run: |
+          set -euo pipefail
+          cd "$BUILD_OUT"
+          # Only collect named files. Never archive the generated signing key.
+          # Exact decompressed /proc/config.gz from RMX2030EX_11_C.63.
+          echo 'b1a185fba6f4b2050d3200289472b483f7d84b7f5ed475757c408063ccb7dfc1  .config' | sha256sum --check --strict
+          test -s Module.symvers
+          test -s diagnostics/module-layout.genksyms.i
+          cp Module.symvers diagnostics/
+          cp kernel/.module.o.cmd diagnostics/module.o.cmd
+          cp include/generated/{autoconf,utsrelease,compile}.h diagnostics/
+          clang --target=aarch64-linux-gnu -dM -E -x c /dev/null > diagnostics/clang-predefines.txt
+          scripts/genksyms/genksyms -T diagnostics/module.symtypes -r /dev/null \
+            < diagnostics/module-layout.genksyms.i > diagnostics/module-layout.crcs
+          test -s diagnostics/module.symtypes
+
+          python3 - <<'PY' | tee diagnostics/abi-report.txt
+          from hashlib import sha256
+          from pathlib import Path
+
+          # Reference hashes from the C.63 active kernel, not the CI toolchain.
+          # Canonical format: sorted symbol, tab, 8 lowercase hex digits, LF.
+          expected = "76636c1671dbc2e4034105d4b4eb97e9d163149f2d902192a6ce21d7662ed205"
+          crcs = {}
+          for line in Path("Module.symvers").read_text().splitlines():
+              value, name, owner, export = line.split()
+              if owner != "vmlinux":
+                  continue
+              if name in crcs:
+                  raise SystemExit(f"Duplicate kernel export {name}")
+              crcs[name] = int(value, 16)
+          if "module_layout" not in crcs or "gsi_write_channel_scratch" not in crcs:
+              raise SystemExit("Missing required kernel CRCs in Module.symvers")
+          table = "".join(f"{name}\t{crcs[name]:08x}\n" for name in sorted(crcs)).encode()
+          Path("diagnostics/kernel-crcs.tsv").write_bytes(table)
+          digest = sha256(table).hexdigest()
+          names = "".join(name + "\n" for name in sorted(crcs)).encode()
+          same_names = sha256(names).hexdigest() == "dc59cd441ebb3b365de86955f6ddba9b89c1c35dd14b3cd19ce4189349f6ac6d"
+          print(f"Kernel exports: {len(crcs)} (C.63: 11541)")
+          print("C.63 export names:", "MATCH" if same_names else "MISMATCH")
+          print(f"CRC table SHA-256: {digest}")
+          print(f"C.63 reference: {expected}")
+          print(f"module_layout: 0x{crcs['module_layout']:08x} (C.63: 0x90f99e93)")
+          print(f"__alloc_skb: 0x{crcs['__alloc_skb']:08x} (C.63: 0xfbb05b23)")
+          print(f"gsi_write_channel_scratch: 0x{crcs['gsi_write_channel_scratch']:08x} (C.63: 0x00000000)")
+          print("C.63 CRC comparison:", "MATCH" if digest == expected else "MISMATCH")
+          PY
+          {
+            echo '### RMX2030 C.63 kernel ABI'
+            sed 's/^/    /' diagnostics/abi-report.txt
+            echo
+            echo 'This build does not test module signatures or device boot.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if grep -qx 'C.63 CRC comparison: MISMATCH' diagnostics/abi-report.txt; then
+            echo '::warning::Kernel export CRCs differ from C.63. See abi-report.txt before device testing.'
+          fi
+
+      - name: Build and verify RMX2030 19743 base DTB and overlay
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
+          diagnostics="$BUILD_OUT/diagnostics"
+          # The bundled DTC cannot parse the early &thermal_zones overlay reference.
+          # Enable -@ via arch/arm64/Makefile only for this dtbs invocation.
+          /usr/bin/dtc --version | tee "$diagnostics/dt-build.log"
+          make -j"$(nproc)" "${make_args[@]}" CONFIG_BUILD_ARM64_DT_OVERLAY=y \
+            DTC_EXT=/usr/bin/dtc dtbs 2>&1 | tee -a "$diagnostics/dt-build.log"
+          cmp "$diagnostics/kernel.config" "$BUILD_OUT/.config"
+          cd "$BUILD_OUT/arch/arm64/boot/dts/19631"
+          # Compare raw, unsorted blobs with C.63 boot DTB index 2 and DTBO index 3.
+          sha256sum trinket-19743.dtb trinket-idp-overlay-19743.dtbo > "$diagnostics/dt-actual.sha256"
+          sha256sum --check --strict <<'HASHES' 2>&1 | tee "$diagnostics/dt-verify.log"
+          b7de172836d75faf88f11a724748be78b9b6f8762e89131626c7ad1214b0a4a5  trinket-19743.dtb
+          ff3fc812e0f585afc53c60e16502a2a2f11ad05f60c9d2437559bdd228d276bb  trinket-idp-overlay-19743.dtbo
+          HASHES
+          echo 'C.63 project 19743: base DTB and overlay match vendor SHA-256.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify Stock Source and Collect Diagnostics
         if: ${{ always() && steps.checkout.outcome == 'success' }}
@@ -319,7 +401,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$BUILD_OUT/diagnostics"
           if [ -f "$BUILD_OUT/.config" ]; then
-            cp "$BUILD_OUT/.config" "$BUILD_OUT/diagnostics/kernel.config"
+            cp "$BUILD_OUT/.config" "$BUILD_OUT/diagnostics/kernel-final.config"
           fi
           if [ -f "$BUILD_OUT/arch/arm64/kernel/vmlinux.lds" ]; then
             cp "$BUILD_OUT/arch/arm64/kernel/vmlinux.lds" "$BUILD_OUT/diagnostics/vmlinux.lds"
@@ -349,7 +431,8 @@ jobs:
           set -euo pipefail
           test -s "$BUILD_OUT/arch/arm64/boot/Image.gz"
           gzip -t "$BUILD_OUT/arch/arm64/boot/Image.gz"
-          find "$BUILD_OUT/arch/arm64/boot/dts" -type f -name '*.dtb' -size +0c -print -quit | grep -q .
+          test -s "$BUILD_OUT/arch/arm64/boot/dts/19631/trinket-19743.dtb"
+          test -s "$BUILD_OUT/arch/arm64/boot/dts/19631/trinket-idp-overlay-19743.dtbo"
           ls -lh "$BUILD_OUT/arch/arm64/boot/Image.gz"
 
       - name: Upload Stock Kernel Outputs
@@ -358,8 +441,8 @@ jobs:
           name: rmx2030-stock-kernel-${{ github.run_number }}
           path: |
             out/arch/arm64/boot/Image.gz
-            out/arch/arm64/boot/dts/**/*.dtb
-            out/arch/arm64/boot/dts/**/*.dtbo
+            out/arch/arm64/boot/dts/19631/trinket-19743.dtb
+            out/arch/arm64/boot/dts/19631/trinket-idp-overlay-19743.dtbo
           retention-days: 3
           if-no-files-found: error
 
