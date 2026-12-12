@@ -1,7 +1,16 @@
 name: Build RMX2030 Kernel
+run-name: RMX2030 C.63 • ${{ inputs.mode }}
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Compare ABI first or reproduce the full stock build
+        type: choice
+        default: abi-compare
+        options:
+          - abi-compare
+          - stock
 
 permissions:
   contents: read
@@ -12,6 +21,7 @@ jobs:
     timeout-minutes: 120
 
     env:
+      CONFIG_SHA: b1a185fba6f4b2050d3200289472b483f7d84b7f5ed475757c408063ccb7dfc1
       ARCH: arm64
       SUBARCH: arm64
       DEFCONFIG: vendor/trinket_oppo/trinket-perf_defconfig
@@ -260,24 +270,21 @@ jobs:
           SH
           chmod +x "$GITHUB_WORKSPACE/ci-tools/final-link"
 
-      - name: Configure and Compile Stock Kernel
+      - name: Prepare shared Kbuild arguments
         run: |
           set -euo pipefail
           make_args=(
-            O="$BUILD_OUT"
             ARCH=arm64
             # Preserve the stock NFC driver and report its known section mismatch.
             # This changes modpost policy only; the annotation defect remains.
             CONFIG_DEBUG_SECTION_MISMATCH=y
             CONFIG_SECTION_MISMATCH_WARN_ONLY=y
-            CC=clang
             CLANG_TRIPLE=aarch64-linux-gnu-
             CROSS_COMPILE=aarch64-linux-gnu-
             CROSS_COMPILE_ARM32=arm-linux-gnueabi-
             LD=ld.lld
             # Keep LLVM for intermediate links; use GNU BFD for final EFI links.
             "LDFINAL_vmlinux=$GITHUB_WORKSPACE/ci-tools/final-link"
-            "GENKSYMS=$GITHUB_WORKSPACE/ci-tools/genksyms-compat"
             AR=llvm-ar
             NM=llvm-nm
             # Match the final GNU BFD ELF producer for Image conversion.
@@ -288,6 +295,272 @@ jobs:
             # Keep the stock function definitions and report prototype warnings.
             KCFLAGS=-Wno-error=strict-prototypes
           )
+          declare -p make_args > "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
+
+      - name: Fetch pinned AOSP Clang 8.0.2
+        if: inputs.mode == 'abi-compare'
+        run: |
+          set -euo pipefail
+          rev=3f889f9c9d42bae85728fa89ba5f92a01704fd83
+          root=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          mkdir -p "$GITHUB_WORKSPACE/toolchains/aosp8"
+          cd "$GITHUB_WORKSPACE/toolchains/aosp8"
+          curl -fsSL --retry 3 --max-time 240 "$root/+archive/$rev/clang-r339409b.tar.gz" -o clang.tar.gz
+          tar -xzf clang.tar.gz bin/clang-8 lib64/libc++.so.1 lib64/clang/8.0.2/include
+          sha256sum --check --strict <<'SHA'
+          676e75705a59b56fbfcd90acd7f7e2b4778d7d13636f9f14f4f61c383cec94ee  bin/clang-8
+          513302fa5d35a65295f1bf0ee4fe9044594bfbbabb0bfd3febb8fc1a41cfc5bc  lib64/libc++.so.1
+          SHA
+          ./bin/clang-8 --version
+
+      - name: Compare stock ABI with Proton 13 and AOSP 8
+        id: abi
+        if: inputs.mode == 'abi-compare'
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
+          report="$BUILD_OUT/diagnostics/abi"
+          mkdir -p "$report"
+          # Kbuild discards the normal stdout of genksyms for .symtypes targets.
+          # Save a copy for comparison and leave the stock -T and -r arguments intact.
+          capture="$GITHUB_WORKSPACE/ci-tools/capture-genksyms"
+          cat > "$capture" <<'CAPTURE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          test "$1" = -T
+          unit=$(basename "$2" .symtypes)
+          cat > "$ABI_DIR/$unit.i"
+          scripts/genksyms/genksyms "$@" < "$ABI_DIR/$unit.i" > "$ABI_DIR/$unit.crcs"
+          cat "$ABI_DIR/$unit.crcs"
+          CAPTURE
+          chmod +x "$capture"
+
+          probe() {
+            local out="$BUILD_OUT/probes/$1" cc="$2"
+            export ABI_DIR="$report/$1"
+            mkdir -p "$out" "$ABI_DIR"
+            local args=("${make_args[@]}" "O=$out" "CC=$cc" "GENKSYMS=$capture")
+            "$cc" --version | tee "$ABI_DIR/compiler.txt"
+            "$cc" --target=aarch64-linux-gnu -dM -E -x c /dev/null | LC_ALL=C sort > "$ABI_DIR/macros.txt"
+            make "${args[@]}" "$DEFCONFIG" > "$ABI_DIR/config.log" 2>&1 || { cat "$ABI_DIR/config.log"; return 1; }
+            make -j"$(nproc)" "${args[@]}" V=1 kernel/module.symtypes net/core/skbuff.symtypes \
+              > "$ABI_DIR/kbuild.log" 2>&1 || { tail -80 "$ABI_DIR/kbuild.log"; return 1; }
+            cp "$out/.config" "$ABI_DIR/kernel.config"
+            echo "$CONFIG_SHA  $ABI_DIR/kernel.config" | sha256sum --check --strict
+            cp "$out/kernel/module.symtypes" "$out/net/core/skbuff.symtypes" "$ABI_DIR/"
+            for unit in module skbuff; do
+              test -s "$ABI_DIR/$unit.i"
+              test -s "$ABI_DIR/$unit.symtypes"
+              test -s "$ABI_DIR/$unit.crcs"
+            done
+          }
+          probe proton13 "$TOOLCHAIN_DIR/bin/clang"
+          probe aosp8 "$GITHUB_WORKSPACE/toolchains/aosp8/bin/clang-8"
+          cd "$report"
+          for file in macros.txt module.symtypes skbuff.symtypes module.i skbuff.i; do
+            diff -u "proton13/$file" "aosp8/$file" > "$file.diff" || test "$?" = 1
+          done
+
+          # C.63 kernel export CRCs for kernel/module.c and net/core/skbuff.c.
+          # Derived from the active ARM64 Image, SHA-256 9c17a774a3f279f4666e89a4abba29ba581276d47c2d9cdaf6ae6682f96f4724.
+          cat > vendor.txt <<'CRC'
+          __module_address 0be204c7
+          __module_get ba795bc8
+          __module_put_and_exit e5cf9ac4
+          __module_text_address 459dd84e
+          __symbol_get 868784cb
+          __symbol_put 6e9dd606
+          __tracepoint_module_get 10f8772b
+          each_symbol_section eb31d655
+          find_module f968b93d
+          find_symbol 1426bccc
+          module_layout 90f99e93
+          module_mutex 324f2f1e
+          module_put 387cad4e
+          module_refcount a907452b
+          ref_module af59f955
+          register_module_notifier f353a698
+          symbol_put_addr 66d87d38
+          try_module_get 3d84234b
+          unregister_module_notifier 6a5ecb18
+          ___pskb_trim 6eb65a48
+          __alloc_skb fbb05b23
+          __kfree_skb e059e918
+          __napi_alloc_skb 0dcdf24d
+          __netdev_alloc_skb 9efa1366
+          __pskb_copy_fclone 0fdb5d90
+          __pskb_pull_tail e191f80e
+          __skb_checksum 5f1c26b2
+          __skb_pad e7dcc63c
+          __skb_tstamp_tx b95e2a5d
+          __skb_vlan_pop 6e747f05
+          __skb_warn_lro_forwarding d1bf5354
+          alloc_skb_with_frags 80b25730
+          build_skb 8ee32c6c
+          consume_skb 1875fc05
+          crc32c_csum_stub 5be63c5b
+          kfree_skb 3cf84b87
+          kfree_skb_list 06abe233
+          kfree_skb_partial 9fac6eae
+          napi_alloc_frag f08c67de
+          napi_consume_skb f2fd6f9a
+          netdev_alloc_frag 1fe912f1
+          pskb_expand_head d8789416
+          pskb_extract 32d63f61
+          pskb_put f2c0a402
+          pskb_trim_rcsum_slow 5c1c596b
+          skb_abort_seq_read 7e03d633
+          skb_add_rx_frag 3ba74170
+          skb_append d8ca8e20
+          skb_append_datato_frags aff75def
+          skb_append_pagefrags 9efd2ce1
+          skb_checksum 9389f91a
+          skb_checksum_setup 742e9726
+          skb_checksum_trimmed ba02c5fd
+          skb_clone 73f0d37c
+          skb_clone_sk afe026c0
+          skb_coalesce_rx_frag 99451bfa
+          skb_complete_tx_timestamp b174ca4a
+          skb_complete_wifi_ack 73973fee
+          skb_copy d57b8123
+          skb_copy_and_csum_bits 6882f61f
+          skb_copy_and_csum_dev d8e6571c
+          skb_copy_bits 5f3f8fb4
+          skb_copy_expand 54223eed
+          skb_copy_ubufs 28dd8fd0
+          skb_cow_data 21e723ef
+          skb_dequeue 938e7028
+          skb_dequeue_tail 3d5a4e03
+          skb_ensure_writable 4c71ec77
+          skb_find_text dff37eee
+          skb_gro_receive 0712a6e1
+          skb_gso_transport_seglen be306545
+          skb_gso_validate_mac_len 9fda4027
+          skb_gso_validate_mtu a1218fed
+          skb_insert a5a1b673
+          skb_morph 1a14df9b
+          skb_partial_csum_set 0ae34158
+          skb_prepare_seq_read 155357f1
+          skb_pull f15fdeab
+          skb_pull_rcsum bf9f0969
+          skb_push 72325f44
+          skb_put bda3bb6d
+          skb_queue_head 6ed141e3
+          skb_queue_purge 7959921c
+          skb_queue_tail 192f53f8
+          skb_realloc_headroom dc3e251d
+          skb_restore_cb 03576a97
+          skb_save_cb dc52108d
+          skb_scrub_packet 7d0e4ea6
+          skb_segment af301340
+          skb_send_sock 92d8a732
+          skb_send_sock_locked 04fab50b
+          skb_seq_read 49047f71
+          skb_splice_bits 12b6855b
+          skb_split f7e7a6e2
+          skb_store_bits 099ee1a2
+          skb_to_sgvec 782a6b09
+          skb_to_sgvec_nomark f9bef048
+          skb_trim 5fbf5030
+          skb_try_coalesce d4a6794b
+          skb_tstamp_tx 98add058
+          skb_tx_error 528fbed9
+          skb_unlink 410e31a1
+          skb_vlan_pop c69a1342
+          skb_vlan_push d8cd7ee1
+          skb_vlan_untag 93dedda2
+          skb_zerocopy 02002c1a
+          skb_zerocopy_headlen ab18a645
+          skb_zerocopy_iter_stream 1fa420c3
+          sock_dequeue_err_skb 4d10358b
+          sock_queue_err_skb 3aff7872
+          sock_zerocopy_alloc 533e5e4b
+          sock_zerocopy_callback bc509469
+          sock_zerocopy_put f476311d
+          sock_zerocopy_put_abort e8acd724
+          sock_zerocopy_realloc 0b111ea0
+          sysctl_max_skb_frags b7c6db70
+          CRC
+          python3 - <<'PY' | tee comparison.md | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import os
+          import re
+
+          reference = dict(line.split() for line in Path("vendor.txt").read_text().splitlines())
+          if len(reference) != 116:
+              raise SystemExit("Incomplete C.63 reference")
+
+          def read_probe(directory):
+              symbols = {}
+              for unit, count in (("module", 19), ("skbuff", 97)):
+                  rows = (Path(directory) / (unit + ".crcs")).read_text().splitlines()
+                  if len(rows) != count:
+                      raise SystemExit(f"Unexpected export count for {directory}/{unit}")
+                  for line in rows:
+                      match = re.fullmatch(r"__crc_(\w+) = 0x([\da-f]{8});", line)
+                      if not match or match[1] in symbols:
+                          raise SystemExit(f"Invalid or duplicate CRC: {line}")
+                      symbols[match[1]] = match[2]
+              if symbols.keys() != reference.keys():
+                  raise SystemExit(f"Unexpected export names in {directory}")
+              return symbols
+
+          baseline = read_probe("proton13")
+          candidate = read_probe("aosp8")
+          def matches(crcs):
+              return sum(crcs[k] == v for k, v in reference.items())
+
+          with Path("comparison.tsv").open("w") as report:
+              print("symbol", "C.63", "Proton13", "AOSP8", sep="\t", file=report)
+              for k, v in reference.items():
+                  print(k, v, baseline[k], candidate[k], sep="\t", file=report)
+
+          changed = sum(candidate[k] != baseline[k] for k in baseline)
+          print("### RMX2030 C.63 ABI experiment\n")
+          print("| Compiler | module_layout | __alloc_skb | Matching CRCs |")
+          print("|---|---|---|---:|")
+          for label, data in (("C.63", reference), ("Proton 13", baseline), ("AOSP 8.0.2", candidate)):
+              print(f"| {label} | `0x{data['module_layout']}` | `0x{data['__alloc_skb']}` | {matches(data)}/116 |")
+          print(f"\n{changed} CRCs differ between compilers.")
+          def declarations(path):
+              # File names and line numbers differ between compiler resource directories.
+              return [line for line in path.read_bytes().splitlines() if not line.startswith(b"# ")]
+
+          for unit in ("module", "skbuff"):
+              a, b = Path("proton13") / unit, Path("aosp8") / unit
+              same = a.with_suffix(".symtypes").read_bytes() == b.with_suffix(".symtypes").read_bytes()
+              same_input = declarations(a.with_suffix(".i")) == declarations(b.with_suffix(".i"))
+              print(f"\n{unit} preprocessor input without line markers: {'identical' if same_input else 'different'}.")
+              print(f"\n{unit}.symtypes: {'identical' if same else 'different'}.")
+
+          # A better sample only qualifies the candidate for a full build, not device use.
+          promote = candidate["module_layout"] == reference["module_layout"] and matches(candidate) > matches(baseline)
+          if promote:
+              print("\nAOSP 8 qualifies for a full CRC comparison.")
+          else:
+              print("\nDiagnostics only. Full build skipped. AOSP 8 must match module_layout and improve the CRC count.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("full=" + str(promote).lower(), file=output)
+          PY
+          if grep -q '^Diagnostics only' comparison.md; then
+            echo '::warning::ABI experiment complete. No full kernel was built. See abi/comparison.tsv.'
+          fi
+
+      - name: Configure and Compile Stock Kernel
+        if: inputs.mode == 'stock' || steps.abi.outputs.full == 'true'
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
+          compiler=clang
+          if [[ "${{ steps.abi.outputs.full }}" == true ]]; then
+            compiler="$GITHUB_WORKSPACE/toolchains/aosp8/bin/clang-8"
+          fi
+          "$compiler" --version >> "$BUILD_OUT/diagnostics/build-info.txt"
+          make_args+=("O=$BUILD_OUT" "CC=$compiler" "GENKSYMS=$GITHUB_WORKSPACE/ci-tools/genksyms-compat")
+          declare -p make_args compiler > "$GITHUB_WORKSPACE/ci-tools/full-args.sh"
+          mkdir -p "$BUILD_OUT/arch/arm64/boot/dts"
           make "${make_args[@]}" "$DEFCONFIG" 2>&1 | tee "$BUILD_OUT/diagnostics/config.log"
           cp "$BUILD_OUT/.config" "$BUILD_OUT/diagnostics/kernel.config"
           for symbol in OPPO_CHARGER OPPO_SM6125Q_CHARGER OPPO_SHORT_USERSPACE; do
@@ -300,8 +573,6 @@ jobs:
           # Record the make override separately from the stock generated config.
           printf 'Make overrides: CONFIG_DEBUG_SECTION_MISMATCH=y CONFIG_SECTION_MISMATCH_WARN_ONLY=y\n' >> "$BUILD_OUT/diagnostics/build-info.txt"
 
-          # Reuse the same compiler and linker settings in the separate DT build.
-          declare -p make_args > "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
           test -x /usr/bin/aarch64-linux-gnu-ld
           test -x /usr/bin/aarch64-linux-gnu-objcopy
           printf 'Image converter: /usr/bin/aarch64-linux-gnu-objcopy\n' >> "$BUILD_OUT/diagnostics/build-info.txt"
@@ -317,18 +588,21 @@ jobs:
           make -j"$(nproc)" "${make_args[@]}" Image.gz 2>&1 | tee -a "$BUILD_OUT/diagnostics/build.log"
 
       - name: Record kernel ABI and compare with RMX2030 C.63
+        if: inputs.mode == 'stock' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
           # Only collect named files. Never archive the generated signing key.
           # Exact decompressed /proc/config.gz from RMX2030EX_11_C.63.
-          echo 'b1a185fba6f4b2050d3200289472b483f7d84b7f5ed475757c408063ccb7dfc1  .config' | sha256sum --check --strict
+          echo "$CONFIG_SHA  .config" | sha256sum --check --strict
           test -s Module.symvers
           test -s diagnostics/module-layout.genksyms.i
           cp Module.symvers diagnostics/
           cp kernel/.module.o.cmd diagnostics/module.o.cmd
           cp include/generated/{autoconf,utsrelease,compile}.h diagnostics/
-          clang --target=aarch64-linux-gnu -dM -E -x c /dev/null > diagnostics/clang-predefines.txt
+          # shellcheck source=/dev/null
+          source "$GITHUB_WORKSPACE/ci-tools/full-args.sh"
+          "$compiler" --target=aarch64-linux-gnu -dM -E -x c /dev/null > diagnostics/clang-predefines.txt
           scripts/genksyms/genksyms -T diagnostics/module.symtypes -r /dev/null \
             < diagnostics/module-layout.genksyms.i > diagnostics/module-layout.crcs
           test -s diagnostics/module.symtypes
@@ -375,10 +649,11 @@ jobs:
           fi
 
       - name: Build and verify RMX2030 19743 base DTB and overlay
+        if: inputs.mode == 'stock' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
-          source "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
+          source "$GITHUB_WORKSPACE/ci-tools/full-args.sh"
           diagnostics="$BUILD_OUT/diagnostics"
           # The bundled DTC cannot parse the early &thermal_zones overlay reference.
           # Enable -@ via arch/arm64/Makefile only for this dtbs invocation.
@@ -425,8 +700,10 @@ jobs:
           fi
           git status --short > "$BUILD_OUT/diagnostics/source-status.txt"
           git diff --exit-code HEAD -- . > "$BUILD_OUT/diagnostics/source.diff"
+          test ! -s "$BUILD_OUT/diagnostics/source-status.txt"
 
       - name: Validate Kernel Outputs
+        if: inputs.mode == 'stock' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           test -s "$BUILD_OUT/arch/arm64/boot/Image.gz"
@@ -436,6 +713,7 @@ jobs:
           ls -lh "$BUILD_OUT/arch/arm64/boot/Image.gz"
 
       - name: Upload Stock Kernel Outputs
+        if: inputs.mode == 'stock' || steps.abi.outputs.full == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: rmx2030-stock-kernel-${{ github.run_number }}
