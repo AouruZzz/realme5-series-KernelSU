@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Stock build or diagnostics (abi-rtic audits stock without MPGen installation)
+        description: Stock build or diagnostics (abi-shipping tests RMX2030 launch API 28)
         type: choice
         default: abi-compare
         options:
@@ -14,6 +14,7 @@ on:
           - abi-inode
           - abi-trust
           - abi-rtic
+          - abi-shipping
           - stock
 
 permissions:
@@ -275,6 +276,8 @@ jobs:
           chmod +x "$GITHUB_WORKSPACE/ci-tools/final-link"
 
       - name: Prepare shared Kbuild arguments
+        env:
+          BUILD_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           make_args=(
@@ -299,6 +302,10 @@ jobs:
             # Keep the stock function definitions and report prototype warnings.
             KCFLAGS=-Wno-error=strict-prototypes
           )
+          # Use launch API 28 only for the isolated stock driver experiment.
+          if [[ "$BUILD_MODE" == abi-shipping ]]; then
+            make_args+=(SHIPPING_API_LEVEL=28)
+          fi
           declare -p make_args > "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
 
       - name: Fetch pinned AOSP Clang 8.0.2
@@ -797,7 +804,7 @@ jobs:
           echo "C63_PUBLIC_PEM=$pem" >> "$GITHUB_ENV"
 
       - name: Configure and compile full kernel
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -843,7 +850,7 @@ jobs:
           make -j"$(nproc)" "${make_args[@]}" Image.gz 2>&1 | tee -a "$BUILD_OUT/diagnostics/build.log"
 
       - name: Record kernel ABI and compare with RMX2030 C.63
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
@@ -1629,7 +1636,7 @@ jobs:
           CRC
 
       - name: Build and verify RMX2030 19743 base DTB and overlay
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -1684,7 +1691,7 @@ jobs:
           test ! -s "$BUILD_OUT/diagnostics/source-status.txt"
 
       - name: Validate Kernel Outputs
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           test -s "$BUILD_OUT/arch/arm64/boot/Image.gz"
@@ -1694,7 +1701,7 @@ jobs:
           ls -lh "$BUILD_OUT/arch/arm64/boot/Image.gz"
 
       - name: Audit RTIC metadata against RMX2030 C.63
-        if: inputs.mode == 'abi-rtic'
+        if: inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping'
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -1808,6 +1815,65 @@ jobs:
               raise SystemExit("Invalid RTIC layout or inconsistent RTIC DTB")
           PY
 
+      - name: Verify C.63 shipping API and battery drivers
+        if: inputs.mode == 'abi-shipping'
+        run: |
+          set -euo pipefail
+          cd "$BUILD_OUT"
+          python3 - <<'PY'
+          import gzip
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+
+          diag = Path("diagnostics")
+          link = (diag / "link-vmlinux.map").read_text()
+          image = gzip.decompress(Path("arch/arm64/boot/Image.gz").read_bytes())
+          adc = Path("drivers/iio/adc/.qcom-spmi-adc5.o.cmd")
+          command = adc.read_text().splitlines()[0] if adc.is_file() and adc.stat().st_size else ""
+          flags = re.findall(r"(?<!\S)-[DU]SHIPPING_API_LEVEL(?:=\S+)?", command)
+          (diag / "shipping-adc-command.txt").write_text(command + "\n")
+          qcom = "drivers/power/supply/qcom/"
+          objects = [qcom + name for name in ("qpnp-qg.o", "qg-util.o", "oppo_qpnp_qg.o")]
+          objects.append("drivers/iio/adc/qcom-spmi-adc5.o")
+          evidence = [line for line in link.splitlines() if any(obj in line for obj in objects)]
+          (diag / "shipping-link.txt").write_text("\n".join(evidence) + "\n")
+
+          def linked(obj):
+              return any(line.split()[-1] == obj and line.lstrip().startswith(".text")
+                         for line in evidence)
+
+          # C.63 boot and the two pre-experiment CI images have different module names.
+          markers = (b"qpnp_qg.batt_valid_ocv\0", b"qpnp_qg.batt_range_pct\0")
+          checks = {
+              "C.63 configuration": hashlib.sha256(Path(".config").read_bytes()).hexdigest() == os.environ["CONFIG_SHA"],
+              "Battery gauge (qpnp-qg.o)": linked(objects[0]),
+              "Gauge utility (qg-util.o)": linked(objects[1]),
+              "Previous gauge (oppo_qpnp_qg.o) absent": not any(objects[2] in line for line in evidence),
+              "ADC5 linked": linked(objects[3]),
+              "ADC5 compiler flag": flags == ["-DSHIPPING_API_LEVEL=28"],
+              "C.63 gauge parameters in Image": all(m in image for m in markers),
+              "Previous gauge parameter absent": b"oppo_qpnp_qg.esr_count\0" not in image,
+          }
+          # Compare to the unmodified abi-rtic build at d961299, separately from C.63.
+          baseline = "4e4579e357b1c5987d5b7df01b6ecc9f9985e5b6236cb609e7fd5fa2ddb173dd"
+          crc = hashlib.sha256((diag / "kernel-crcs.tsv").read_bytes()).hexdigest()
+          delta = "UNCHANGED" if crc == baseline else "CHANGED"
+          rows = ["### RMX2030 C.63 shipping API audit", "", "| Check | Result |", "|---|---|",
+                  "| Requested SHIPPING_API_LEVEL | 28 |"]
+          rows += [f"| {name} | {'PASS' if ok else 'FAIL'} |" for name, ok in checks.items()]
+          rows += [f"| Export CRC table vs abi-rtic (d961299) | {delta} |",
+                   "", "Diagnostic only. Battery readings and device boot remain untested. Do not flash."]
+          report = "\n".join(rows) + "\n"
+          (diag / "shipping-audit.md").write_text(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(report)
+          print(report)
+          if not all(checks.values()):
+              raise SystemExit("Shipping API verification failed. See shipping-audit.md and shipping-*.txt")
+          PY
+
       - name: Upload Stock Kernel Outputs
         if: inputs.mode == 'stock' || steps.abi.outputs.full == 'true'
         uses: actions/upload-artifact@v4
@@ -1824,7 +1890,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rmx2030-${{ (inputs.mode == 'abi-rtic' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust') && inputs.mode || 'stock' }}-diagnostics-${{ github.run_number }}
+          name: rmx2030-${{ (inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust') && inputs.mode || 'stock' }}-diagnostics-${{ github.run_number }}
           path: out/diagnostics/
           retention-days: 7
           if-no-files-found: warn
