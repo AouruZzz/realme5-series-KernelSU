@@ -49,9 +49,19 @@ ulang. Kernel ARM64 berada dalam satu stream gzip. Empat DTB hardware tetap iden
 dalam urutan 19632, 19631, 19743, generic. Overlay indeks 3 diverifikasi terpisah
 dan tidak ditambahkan ke image. Partisi dtbo yang sedang dipakai tidak diubah.
 
-Slot kelima adalah FDT metadata RTIC. Mode ketat mengharuskan FDT dengan skema
-C.63 dan ikatan offset, ukuran, alamat serta digest ke kernel baru. Jika tidak
-tersedia, skrip berhenti. Jangan menyalin metadata RTIC lama. Output RAM hanya
+### Opsi A untuk uji RAM
+
+Referensi original tetap wajib mempunyai lima FDT. Jika kit tidak berisi RTIC
+dan audit mengonfirmasi tidak ada object, marker, DTS dan DTB RTIC, perintah
+`pack` dan `verify` otomatis memakai empat DTB hardware. Periksa pesan
+`OPTION A / RAM ONLY` serta SHA-256 indeks 0–3. Hanya FDT metadata RTIC
+173 byte di posisi terakhir yang dihilangkan dari daftar. Hasil ini berbeda
+dari susunan lengkap vendor. Verifikasi menolak FDT ekstra dan perubahan urutan.
+Bila kit menyediakan RTIC baru, skrip memeriksa ikatannya dengan kernel baru.
+RTIC tidak valid atau bukti yang tidak konsisten menghentikan proses.
+Jangan menghapus berkas kit atau menyalin metadata lama.
+
+Output RAM hanya
 memuat payload Android yang disejajarkan ke page. Signature AVB dan footer partisi
 original tidak berlaku untuk kernel baru dan tidak disalin. Pemeriksaan struktur
 tidak menjamin bootloader menerima image. Jangan ubah vbmeta atau status kunci.

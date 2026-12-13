@@ -154,6 +154,8 @@ def verify(blob, header, original_gzip, raw, trees):
     check(compressed[:10] == original_gzip[:10] and extracted == raw, "gzip header or Image")
     check(actual == trees, "appended DTB order or contents")
     print("PASS: v1, 4096, SHA-1 ID, gzip, Image, padding and ordered FDTs")
+    for index, tree in enumerate(actual):
+        print("DTB", index, len(tree), sha(tree))
     print("SHA256", sha(blob))
 
 
@@ -174,9 +176,22 @@ def local(args):
     evidence(files)
     raw = kernel(files["Image.gz"], args.tag)
     check(trees[2] == files[DT], "project 19743 index 2")
-    check("rtic_mp.dtb" in files, "strict C.63 requires a valid fifth RTIC FDT, none in kit")
-    check_rtic(files["rtic_mp.dtb"], trees[4], raw)
-    trees[4] = files["rtic_mp.dtb"]
+    if "rtic_mp.dtb" in files:
+        # Never silently downgrade a kit containing a bad fifth FDT.
+        check_rtic(files["rtic_mp.dtb"], trees[4], raw)
+        trees[4] = files["rtic_mp.dtb"]
+        print("RAM: four hardware DTBs + verified RTIC FDT")
+    else:
+        audit = files["rtic-audit.md"].decode().splitlines()
+        absent = ("| RTIC audit | INCOMPLETE |", "| Image MP markers | 0 |",
+                  "| rtic_mp.o in final link map | MISSING |",
+                  "| rtic_mp.o on disk | MISSING |", "| rtic_mp.dts | MISSING |",
+                  "| rtic_mp.dtb binding to Image | MISSING |")
+        check(all(row in audit for row in absent), "inconsistent RTIC audit for option A")
+        check(not (KIT / "rtic_mp.dtb").exists() and b"--==!!!RTIC MP!!!==--" not in raw,
+              "unexpected RTIC data for option A")
+        trees = trees[:4]
+        print("OPTION A / RAM ONLY: 19632, 19631, 19743, generic. RTIC FDT omitted. Never flash.")
     print("Commit", meta["commit"], "expected uname -v prefix #" + args.tag)
     path = Path("boot-test.img")
     if args.command == "pack":
