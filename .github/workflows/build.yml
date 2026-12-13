@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Stock build or diagnostics (abi-shipping tests RMX2030 launch API 28)
+        description: Stock or diagnostics (abi-combined produces a RAM-test kit, legacy futex)
         type: choice
         default: abi-compare
         options:
@@ -15,6 +15,7 @@ on:
           - abi-trust
           - abi-rtic
           - abi-shipping
+          - abi-combined
           - stock
 
 permissions:
@@ -303,8 +304,12 @@ jobs:
             KCFLAGS=-Wno-error=strict-prototypes
           )
           # Use launch API 28 only for the isolated stock driver experiment.
-          if [[ "$BUILD_MODE" == abi-shipping ]]; then
+          if [[ "$BUILD_MODE" == abi-shipping || "$BUILD_MODE" == abi-combined ]]; then
             make_args+=(SHIPPING_API_LEVEL=28)
+          fi
+          if [[ "$BUILD_MODE" == abi-combined ]]; then
+            # Keep UTS_RELEASE intact for the vendor modules. Identify this run in uname -v.
+            make_args+=("KBUILD_BUILD_VERSION=C63-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
           fi
           declare -p make_args > "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
 
@@ -659,7 +664,7 @@ jobs:
           fi
 
       - name: Prepare isolated C.63 inode experiment
-        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust'
+        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined'
         run: |
           set -euo pipefail
           echo '::warning::Diagnostic only. This experiment restores legacy futex lifetime behavior. Do not deploy.'
@@ -759,7 +764,7 @@ jobs:
           echo "TRIAL_DIR=$trial" >> "$GITHUB_ENV"
 
       - name: Pin the RMX2030 C.63 public module certificate
-        if: inputs.mode == 'abi-trust'
+        if: inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined'
         run: |
           set -euo pipefail
           # Public X.509 only, extracted from the active RMX2030EX_11_C.63 Image.
@@ -804,7 +809,7 @@ jobs:
           echo "C63_PUBLIC_PEM=$pem" >> "$GITHUB_ENV"
 
       - name: Configure and compile full kernel
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -850,7 +855,7 @@ jobs:
           make -j"$(nproc)" "${make_args[@]}" Image.gz 2>&1 | tee -a "$BUILD_OUT/diagnostics/build.log"
 
       - name: Record kernel ABI and compare with RMX2030 C.63
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
@@ -911,7 +916,7 @@ jobs:
           fi
 
       - name: Verify both public certificates in the final ARM64 Image
-        if: inputs.mode == 'abi-trust'
+        if: inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined'
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
@@ -961,7 +966,7 @@ jobs:
           TRUST
 
       - name: Check inode DWARF and all C.63 CRCs
-        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust'
+        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined'
         env:
           # Reference data only, never passed to Kbuild or genksyms.
           C63_CRC_BASE64: |
@@ -1636,7 +1641,7 @@ jobs:
           CRC
 
       - name: Build and verify RMX2030 19743 base DTB and overlay
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -1691,7 +1696,7 @@ jobs:
           test ! -s "$BUILD_OUT/diagnostics/source-status.txt"
 
       - name: Validate Kernel Outputs
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           test -s "$BUILD_OUT/arch/arm64/boot/Image.gz"
@@ -1701,7 +1706,7 @@ jobs:
           ls -lh "$BUILD_OUT/arch/arm64/boot/Image.gz"
 
       - name: Audit RTIC metadata against RMX2030 C.63
-        if: inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping'
+        if: inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-combined'
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -1816,7 +1821,7 @@ jobs:
           PY
 
       - name: Verify C.63 shipping API and battery drivers
-        if: inputs.mode == 'abi-shipping'
+        if: inputs.mode == 'abi-shipping' || inputs.mode == 'abi-combined'
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
@@ -1874,6 +1879,27 @@ jobs:
               raise SystemExit("Shipping API verification failed. See shipping-audit.md and shipping-*.txt")
           PY
 
+      - name: Stage verified C.63 RAM test kit
+        if: inputs.mode == 'abi-combined'
+        run: |
+          set -euo pipefail
+          python3 .github/c63/repack.py stage "$BUILD_OUT" "$GITHUB_WORKSPACE/ram-kit"
+          cp .github/c63/{repack.py,README.md} "$GITHUB_WORKSPACE/ram-kit/"
+          {
+            echo '### C.63 combined build — RAM test only'
+            echo "Expected uname -v prefix: #C63-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            echo 'C8.1 validation is still required locally. Legacy futex. Back up data. Never flash.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload combined RAM test kit
+        if: inputs.mode == 'abi-combined'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmx2030-abi-combined-ram-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ram-kit/
+          retention-days: 3
+          if-no-files-found: error
+
       - name: Upload Stock Kernel Outputs
         if: inputs.mode == 'stock' || steps.abi.outputs.full == 'true'
         uses: actions/upload-artifact@v4
@@ -1890,7 +1916,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rmx2030-${{ (inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust') && inputs.mode || 'stock' }}-diagnostics-${{ github.run_number }}
+          name: rmx2030-${{ (inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined') && inputs.mode || 'stock' }}-diagnostics-${{ github.run_number }}
           path: out/diagnostics/
           retention-days: 7
           if-no-files-found: warn
