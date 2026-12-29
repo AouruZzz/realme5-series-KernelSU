@@ -794,6 +794,7 @@ jobs:
           } | tee -a "$BUILD_OUT/diagnostics/build-info.txt"
           rm -rf "$ksun_dir/.git"
           python3 .github/ksun/patch_sucompat.py "$ksun_dir"
+          python3 .github/ksun/patch_uid_policy.py "$ksun_dir"
 
           # Disable unused struct seccomp filter_count auto-patch (put_seccomp_filter exists on 4.14.117).
           python3 - "$ksun_dir/kernel/Kbuild" <<'PY'
