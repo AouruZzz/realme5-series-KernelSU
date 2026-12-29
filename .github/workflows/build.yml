@@ -16,6 +16,7 @@ on:
           - abi-rtic
           - abi-shipping
           - abi-combined
+          - ksun-c63
           - stock
 
 permissions:
@@ -34,6 +35,9 @@ jobs:
       BUILD_OUT: ${{ github.workspace }}/out
       TOOLCHAIN_DIR: ${{ github.workspace }}/toolchains/clang
       CLANG_COMMIT: 9fb011b183fe7e69b04b873ef6533b4b077e3c5e
+      KSUN_REPO: https://github.com/KernelSU-Next/KernelSU-Next.git
+      KSUN_REF: legacy
+      KSUN_COMMIT: aff55cb161b41be6668079b32db9b8609c7640fa
 
     defaults:
       run:
@@ -304,12 +308,15 @@ jobs:
             KCFLAGS=-Wno-error=strict-prototypes
           )
           # Use launch API 28 only for the isolated stock driver experiment.
-          if [[ "$BUILD_MODE" == abi-shipping || "$BUILD_MODE" == abi-combined ]]; then
+          if [[ "$BUILD_MODE" == abi-shipping || "$BUILD_MODE" == abi-combined || "$BUILD_MODE" == ksun-c63 ]]; then
             make_args+=(SHIPPING_API_LEVEL=28)
           fi
           if [[ "$BUILD_MODE" == abi-combined ]]; then
             # Keep UTS_RELEASE intact for the vendor modules. Identify this run in uname -v.
             make_args+=("KBUILD_BUILD_VERSION=C63-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
+          elif [[ "$BUILD_MODE" == ksun-c63 ]]; then
+            # Keep UTS_RELEASE intact for the vendor modules. Distinct tag for KernelSU-Next.
+            make_args+=("KBUILD_BUILD_VERSION=C63K-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
           fi
           declare -p make_args > "$GITHUB_WORKSPACE/ci-tools/make-args.sh"
 
@@ -664,7 +671,7 @@ jobs:
           fi
 
       - name: Prepare isolated C.63 inode experiment
-        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined'
+        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63'
         run: |
           set -euo pipefail
           echo '::warning::Diagnostic only. This experiment restores legacy futex lifetime behavior. Do not deploy.'
@@ -763,8 +770,54 @@ jobs:
           git diff --stat HEAD | tee "$BUILD_OUT/diagnostics/inode-changes.txt"
           echo "TRIAL_DIR=$trial" >> "$GITHUB_ENV"
 
+      - name: Prepare KernelSU-Next legacy and manual hooks
+        if: inputs.mode == 'ksun-c63'
+        run: |
+          set -euo pipefail
+          test -n "${TRIAL_DIR:-}" && test -d "$TRIAL_DIR"
+          ksun_dir="$GITHUB_WORKSPACE/ksun-src"
+          rm -rf "$ksun_dir"
+          git clone --single-branch --branch "$KSUN_REF" "$KSUN_REPO" "$ksun_dir"
+          git -C "$ksun_dir" checkout --detach "$KSUN_COMMIT"
+          test "$(git -C "$ksun_dir" rev-parse HEAD)" = "$KSUN_COMMIT"
+          ksu_count=$(git -C "$ksun_dir" rev-list --count HEAD)
+          ksu_ver=$((30000 + ksu_count + 289))
+          ksu_tag=$(git -C "$ksun_dir" describe --tags --abbrev=0 2>/dev/null || echo v0.0.1)
+          [[ "$ksu_ver" =~ ^3[0-9]{4,}$ ]]
+          echo "KSU_VERSION_OVERRIDE=$ksu_ver" >> "$GITHUB_ENV"
+          echo "KSU_VERSION_TAG_OVERRIDE=$ksu_tag" >> "$GITHUB_ENV"
+          {
+            printf 'KernelSU-Next ref: %s\n' "$KSUN_REF"
+            printf 'KernelSU-Next commit: %s\n' "$KSUN_COMMIT"
+            printf 'KSU_VERSION_OVERRIDE: %s\n' "$ksu_ver"
+            printf 'KSU_VERSION_TAG_OVERRIDE: %s\n' "$ksu_tag"
+          } | tee -a "$BUILD_OUT/diagnostics/build-info.txt"
+          rm -rf "$ksun_dir/.git"
+          python3 .github/ksun/patch_sucompat.py "$ksun_dir"
+
+          # Disable unused struct seccomp filter_count auto-patch (put_seccomp_filter exists on 4.14.117).
+          python3 - "$ksun_dir/kernel/Kbuild" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          pat = r'ifneq \(\$\(shell grep -q "atomic_t filter_count;"[\s\S]*?\nendif\n'
+          s2, n = re.subn(pat, "# seccomp filter_count auto-patch disabled for RMX2030 C.63 ABI stability\n", s)
+          if n != 1:
+              raise SystemExit(f"Expected 1 seccomp auto-patch block in Kbuild, found {n}")
+          p.write_text(s2)
+          print("OK: disabled Kbuild seccomp.h auto-patch")
+          PY
+
+          ln -sfn "$ksun_dir/kernel" "$TRIAL_DIR/drivers/kernelsu"
+          test -f "$TRIAL_DIR/drivers/kernelsu/include/uapi/ksu.h"
+          python3 .github/ksun/apply_hooks.py "$TRIAL_DIR"
+          git -C "$TRIAL_DIR" diff HEAD > "$BUILD_OUT/diagnostics/ksun-hooks.diff"
+          git -C "$TRIAL_DIR" diff --exit-code HEAD -- include/linux/seccomp.h
+
       - name: Pin the RMX2030 C.63 public module certificate
-        if: inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined'
+        if: inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63'
         run: |
           set -euo pipefail
           # Public X.509 only, extracted from the active RMX2030EX_11_C.63 Image.
@@ -809,7 +862,9 @@ jobs:
           echo "C63_PUBLIC_PEM=$pem" >> "$GITHUB_ENV"
 
       - name: Configure and compile full kernel
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63' || steps.abi.outputs.full == 'true'
+        env:
+          BUILD_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -826,9 +881,20 @@ jobs:
             test -s "$C63_PUBLIC_PEM"
             make_args+=("CONFIG_SYSTEM_TRUSTED_KEYS=\"$C63_PUBLIC_PEM\"")
           fi
+          if [[ "${BUILD_MODE:-}" == ksun-c63 ]]; then
+            make_args+=("KSU_VERSION_OVERRIDE=$KSU_VERSION_OVERRIDE" "KSU_VERSION_TAG_OVERRIDE=$KSU_VERSION_TAG_OVERRIDE")
+          fi
           declare -p make_args compiler > "$GITHUB_WORKSPACE/ci-tools/full-args.sh"
           mkdir -p "$BUILD_OUT/arch/arm64/boot/dts"
           make "${make_args[@]}" "$DEFCONFIG" 2>&1 | tee "$BUILD_OUT/diagnostics/config.log"
+          if [[ "${BUILD_MODE:-}" == ksun-c63 ]]; then
+            cp "$BUILD_OUT/.config" "$BUILD_OUT/diagnostics/baseline.config"
+            cat "$GITHUB_WORKSPACE/stock/android/kernel/msm-4.14/.github/ksun/ksun.config" >> "$BUILD_OUT/.config"
+            make "${make_args[@]}" olddefconfig 2>&1 | tee -a "$BUILD_OUT/diagnostics/config.log"
+            python3 "$GITHUB_WORKSPACE/stock/android/kernel/msm-4.14/.github/ksun/check_config.py" \
+              "$BUILD_OUT/diagnostics/baseline.config" "$BUILD_OUT/.config" "$CONFIG_SHA" \
+              "$BUILD_OUT/diagnostics/ksun-config-diff.txt" | tee "$BUILD_OUT/diagnostics/ksun-config-check.txt"
+          fi
           cp "$BUILD_OUT/.config" "$BUILD_OUT/diagnostics/kernel.config"
           for symbol in OPPO_CHARGER OPPO_SM6125Q_CHARGER OPPO_SHORT_USERSPACE; do
             if ! grep -qx "CONFIG_$symbol=y" "$BUILD_OUT/.config"; then
@@ -853,15 +919,31 @@ jobs:
             exit 1
           fi
           make -j"$(nproc)" "${make_args[@]}" Image.gz 2>&1 | tee -a "$BUILD_OUT/diagnostics/build.log"
+          if [[ "${BUILD_MODE:-}" == ksun-c63 ]]; then
+            git -C "$TRIAL_DIR" diff HEAD > "$BUILD_OUT/diagnostics/ksun-postbuild.diff"
+            git -C "$TRIAL_DIR" diff --exit-code HEAD -- include/linux/seccomp.h
+            grep -E "\b(ksu_handle_sys_reboot|ksu_handle_execveat|ksu_lsm_hook_init)\b" \
+              "$BUILD_OUT/diagnostics/link-vmlinux.map" > "$BUILD_OUT/diagnostics/ksun-linked-symbols.txt"
+            for sym in ksu_handle_sys_reboot ksu_handle_execveat ksu_lsm_hook_init; do
+              grep -qw "$sym" "$BUILD_OUT/diagnostics/ksun-linked-symbols.txt"
+            done
+          fi
 
       - name: Record kernel ABI and compare with RMX2030 C.63
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63' || steps.abi.outputs.full == 'true'
+        env:
+          BUILD_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
           # Only collect named files. Never archive the generated signing key.
           # Exact decompressed /proc/config.gz from RMX2030EX_11_C.63.
-          echo "$CONFIG_SHA  .config" | sha256sum --check --strict
+          if [[ "${BUILD_MODE:-}" == ksun-c63 ]]; then
+            echo "$CONFIG_SHA  diagnostics/baseline.config" | sha256sum --check --strict
+            grep -qx '#define UTS_RELEASE "4.14.117-perf+"' include/generated/utsrelease.h
+          else
+            echo "$CONFIG_SHA  .config" | sha256sum --check --strict
+          fi
           test -s Module.symvers
           test -s diagnostics/module-layout.genksyms.i
           cp Module.symvers diagnostics/
@@ -916,7 +998,7 @@ jobs:
           fi
 
       - name: Verify both public certificates in the final ARM64 Image
-        if: inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined'
+        if: inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63'
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
@@ -966,7 +1048,7 @@ jobs:
           TRUST
 
       - name: Check inode DWARF and all C.63 CRCs
-        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined'
+        if: inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63'
         env:
           # Reference data only, never passed to Kbuild or genksyms.
           C63_CRC_BASE64: |
@@ -1641,7 +1723,7 @@ jobs:
           CRC
 
       - name: Build and verify RMX2030 19743 base DTB and overlay
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           # shellcheck source=/dev/null
@@ -1691,12 +1773,15 @@ jobs:
             readelf -Ws "$BUILD_OUT/vmlinux.o" |
               awk '/selinux_enforcing|ss_initialized|__bss|__rtic|_text$|_end$/' > "$BUILD_OUT/diagnostics/rtic-symbols.txt"
           fi
+          if [ -n "${TRIAL_DIR:-}" ] && [ -d "$TRIAL_DIR" ]; then
+            git -C "$TRIAL_DIR" diff HEAD > "$BUILD_OUT/diagnostics/ksun-postbuild.diff" || true
+          fi
           git status --short > "$BUILD_OUT/diagnostics/source-status.txt"
           git diff --exit-code HEAD -- . > "$BUILD_OUT/diagnostics/source.diff"
           test ! -s "$BUILD_OUT/diagnostics/source-status.txt"
 
       - name: Validate Kernel Outputs
-        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || steps.abi.outputs.full == 'true'
+        if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63' || steps.abi.outputs.full == 'true'
         run: |
           set -euo pipefail
           test -s "$BUILD_OUT/arch/arm64/boot/Image.gz"
@@ -1706,7 +1791,7 @@ jobs:
           ls -lh "$BUILD_OUT/arch/arm64/boot/Image.gz"
 
       - name: Audit RTIC metadata against RMX2030 C.63
-        if: inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-combined'
+        if: inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63'
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -1821,7 +1906,9 @@ jobs:
           PY
 
       - name: Verify C.63 shipping API and battery drivers
-        if: inputs.mode == 'abi-shipping' || inputs.mode == 'abi-combined'
+        if: inputs.mode == 'abi-shipping' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63'
+        env:
+          BUILD_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
@@ -1852,7 +1939,13 @@ jobs:
           # C.63 boot and the two pre-experiment CI images have different module names.
           markers = (b"qpnp_qg.batt_valid_ocv\0", b"qpnp_qg.batt_range_pct\0")
           checks = {
-              "C.63 configuration": hashlib.sha256(Path(".config").read_bytes()).hexdigest() == os.environ["CONFIG_SHA"],
+              "C.63 configuration": (
+                  hashlib.sha256(Path("diagnostics/baseline.config").read_bytes()).hexdigest() == os.environ["CONFIG_SHA"]
+                  and Path("diagnostics/ksun-config-check.txt").is_file()
+                  and "PASS: ksun config delta" in Path("diagnostics/ksun-config-check.txt").read_text()
+              ) if os.environ.get("BUILD_MODE") == "ksun-c63" else (
+                  hashlib.sha256(Path(".config").read_bytes()).hexdigest() == os.environ["CONFIG_SHA"]
+              ),
               "Battery gauge (qpnp-qg.o)": linked(objects[0]),
               "Gauge utility (qg-util.o)": linked(objects[1]),
               "Previous gauge (oppo_qpnp_qg.o) absent": not any(objects[2] in line for line in evidence),
@@ -1880,14 +1973,20 @@ jobs:
           PY
 
       - name: Stage verified C.63 RAM test kit
-        if: inputs.mode == 'abi-combined'
+        if: inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63'
+        env:
+          BUILD_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           python3 .github/c63/repack.py stage "$BUILD_OUT" "$GITHUB_WORKSPACE/ram-kit"
           cp .github/c63/{repack.py,README.md} "$GITHUB_WORKSPACE/ram-kit/"
           {
             echo '### C.63 combined build — RAM test only'
-            echo "Expected uname -v prefix: #C63-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            if [[ "${BUILD_MODE:-}" == ksun-c63 ]]; then
+              echo "Expected uname -v prefix: #C63K-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            else
+              echo "Expected uname -v prefix: #C63-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            fi
             echo 'C8.1 validation is still required locally. Legacy futex. Back up data. Never flash.'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1896,6 +1995,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rmx2030-abi-combined-ram-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ram-kit/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload KernelSU-Next C.63 test kit
+        if: inputs.mode == 'ksun-c63'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmx2030-ksun-c63-${{ github.run_number }}-${{ github.run_attempt }}
           path: ram-kit/
           retention-days: 3
           if-no-files-found: error
@@ -1916,7 +2024,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rmx2030-${{ (inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined') && inputs.mode || 'stock' }}-diagnostics-${{ github.run_number }}
+          name: rmx2030-${{ (inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63') && inputs.mode || 'stock' }}-diagnostics-${{ github.run_number }}
           path: out/diagnostics/
           retention-days: 7
           if-no-files-found: warn
