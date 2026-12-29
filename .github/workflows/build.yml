@@ -888,7 +888,10 @@ jobs:
           mkdir -p "$BUILD_OUT/arch/arm64/boot/dts"
           make "${make_args[@]}" "$DEFCONFIG" 2>&1 | tee "$BUILD_OUT/diagnostics/config.log"
           if [[ "${BUILD_MODE:-}" == ksun-c63 ]]; then
-            cp "$BUILD_OUT/.config" "$BUILD_OUT/diagnostics/baseline.config"
+            mkdir -p "$BUILD_OUT/baseline-cfg"
+            make -C "$GITHUB_WORKSPACE/stock/android/kernel/msm-4.14" "${make_args[@]}" "O=$BUILD_OUT/baseline-cfg" "$DEFCONFIG" > "$BUILD_OUT/diagnostics/baseline-config.log" 2>&1 || { cat "$BUILD_OUT/diagnostics/baseline-config.log"; exit 1; }
+            cp "$BUILD_OUT/baseline-cfg/.config" "$BUILD_OUT/diagnostics/baseline.config"
+            rm -rf "$BUILD_OUT/baseline-cfg"
             cat "$GITHUB_WORKSPACE/stock/android/kernel/msm-4.14/.github/ksun/ksun.config" >> "$BUILD_OUT/.config"
             make "${make_args[@]}" olddefconfig 2>&1 | tee -a "$BUILD_OUT/diagnostics/config.log"
             python3 "$GITHUB_WORKSPACE/stock/android/kernel/msm-4.14/.github/ksun/check_config.py" \
