@@ -857,11 +857,17 @@ jobs:
           r_anchor = "    return 0;\n}\n\nvoid apply_kernelsu_rules()"
           import textwrap
           r_patch = textwrap.dedent("""\
-              // RMX2030 C.63: allow rutilsdaemon entrypoints and self-init property setup
+// RMX2030 C.63: allow rutilsdaemon entrypoints and self-init property setup
               ksu_allow(db, "rutilsdaemon", "self_init_exec", "file", ALL);
               ksu_allow(db, "rutilsdaemon", "system_file", "file", "entrypoint");
-              ksu_allow(db, "rutilsdaemon", "criticallog_exec", "file", "entrypoint");
-              ksu_allow(db, "rutilsdaemon", "oppodebugtool_exec", "file", "entrypoint");
+              ksu_allow(db, "rutilsdaemon", "criticallog_exec", "file", ALL);
+              ksu_allow(db, "rutilsdaemon", "oppodebugtool_exec", "file", ALL);
+              ksu_allow(db, "rutilsdaemon", "shell_exec", "file", ALL);
+              ksu_allow(db, "rutilsdaemon", "vendor_file", "file", "read");
+              ksu_allow(db, "rutilsdaemon", "vendor_file", "file", "open");
+              ksu_allow(db, "rutilsdaemon", "vendor_file", "file", "getattr");
+              ksu_allow(db, "rutilsdaemon", "vendor_file", "file", "map");
+              ksu_allow(db, "rutilsdaemon", "vendor_default_prop", "file", ALL);
               ksu_allow(db, "rutilsdaemon", "property_socket", "sock_file", "write");
               ksu_allow(db, "rutilsdaemon", "init", "unix_stream_socket", "connectto");
               ksu_allow(db, "rutilsdaemon", "system_server", "binder", "call");
