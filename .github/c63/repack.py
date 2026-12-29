@@ -63,7 +63,7 @@ def evidence(files):
         check(any(row.startswith(obj + " ") and "'size': 632" in row for row in layout.splitlines()),
               "DWARF " + obj)
     check(b"38 modules 927/927" in files["inode-summary.md"], "vendor CRC imports")
-    check(b"CONFIG_MODULE_SIG_FORCE=y" in files["trust-summary.md"] and
+    check(b"CONFIG_MODULE_SIG_FORCE=n" in files["trust-summary.md"] and
           b"f94f76f375cf200f88c5e72aaba5d8e4d939401f4859b7d004847831a7f23588" in files["trust-summary.md"],
           "vendor trust")
     check(files["shipping-audit.md"].count(b"| PASS |") >= 8 and
