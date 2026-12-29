@@ -853,7 +853,42 @@ jobs:
               if old not in r:
                   raise SystemExit("ksu_avc_seqno block missing in rules.c")
               rls.write_text(r.replace(old, new, 1), encoding="utf-8")
-          print("OK: patched services.c and rules.c for AVC seqno sync")
+              r2 = rls.read_text(encoding="utf-8")
+          r_anchor = "    return 0;\n}\n\nvoid apply_kernelsu_rules()"
+          import textwrap
+          r_patch = textwrap.dedent("""\
+              // RMX2030 C.63: allow rutilsdaemon entrypoints and self-init property setup
+              ksu_allow(db, "rutilsdaemon", "self_init_exec", "file", ALL);
+              ksu_allow(db, "rutilsdaemon", "system_file", "file", "entrypoint");
+              ksu_allow(db, "rutilsdaemon", "criticallog_exec", "file", "entrypoint");
+              ksu_allow(db, "rutilsdaemon", "oppodebugtool_exec", "file", "entrypoint");
+              ksu_allow(db, "rutilsdaemon", "property_socket", "sock_file", "write");
+              ksu_allow(db, "rutilsdaemon", "init", "unix_stream_socket", "connectto");
+              ksu_allow(db, "rutilsdaemon", "system_server", "binder", "call");
+              ksu_allow(db, "rutilsdaemon", "oppo_version_proc", "file", ALL);
+              ksu_allow(db, "rutilsdaemon", "oppo_version_proc", "dir", ALL);
+              ksu_allow(db, "rutilsdaemon", "oppo_reserve_file", "dir", ALL);
+              ksu_allow(db, "rutilsdaemon", "oppo_reserve_file", "file", ALL);
+              ksu_allow(db, "rutilsdaemon", "oppo_reserve_radio_file", "dir", ALL);
+              ksu_allow(db, "rutilsdaemon", "oppo_reserve_radio_file", "file", ALL);
+              ksu_allow(db, "rutilsdaemon", "mnt_vendor_file", "dir", ALL);
+              ksu_allow(db, "rutilsdaemon", "mnt_vendor_file", "file", ALL);
+              ksu_allow(db, "rutilsdaemon", "oppo_vendor_prop", "property_service", "set");
+              ksu_allow(db, "rutilsdaemon", "oppo_prop", "property_service", "set");
+              ksu_allow(db, "rutilsdaemon", "default_prop", "property_service", "set");
+              ksu_allow(db, "rutilsdaemon", "fingerprint_prop", "property_service", "set");
+              ksu_allow(db, "rutilsdaemon", "exported_fingerprint_prop", "property_service", "set");
+              ksu_allow(db, "rutilsdaemon", "exported_default_prop", "property_service", "set");
+
+              return 0;
+          }
+
+          void apply_kernelsu_rules()""")
+          if "RMX2030 C.63: allow rutilsdaemon" not in r2:
+              if r_anchor not in r2:
+                  raise SystemExit("apply_kernelsu_rules anchor missing in rules.c")
+              rls.write_text(r2.replace(r_anchor, r_patch, 1), encoding="utf-8")
+          print("OK: patched services.c and rules.c for AVC seqno sync and rutilsdaemon")
           PY
           git -C "$TRIAL_DIR" diff HEAD > "$BUILD_OUT/diagnostics/ksun-hooks.diff"
           git -C "$TRIAL_DIR" diff --exit-code HEAD -- include/linux/seccomp.h
