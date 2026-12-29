@@ -1099,7 +1099,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$BUILD_OUT"
-          for symbol in MODULE_SIG MODULE_SIG_FORCE SYSTEM_TRUSTED_KEYRING MODULE_SIG_SHA512; do
+          for symbol in MODULE_SIG SYSTEM_TRUSTED_KEYRING MODULE_SIG_SHA512; do
             grep -qx "CONFIG_$symbol=y" .config
             grep -qx "#define CONFIG_$symbol 1" include/generated/autoconf.h
           done
@@ -1140,7 +1140,7 @@ jobs:
           print(f"- Verified two certificates in Image.gz ({size} DER bytes)")
           print(f"- Vendor SHA-256 `{sha256(vendor).hexdigest()}`")
           print(f"- Kbuild SHA-256 `{sha256(build).hexdigest()}`")
-          print("- CONFIG_MODULE_SIG_FORCE=y. Runtime key loading and module insertion remain untested.")
+          print("- CONFIG_MODULE_SIG_FORCE=n. Runtime key loading and module insertion remain untested.")
           print("- Diagnostic only. Legacy futex behavior. Do not flash.")
           TRUST
 

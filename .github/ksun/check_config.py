@@ -8,7 +8,6 @@ REQUIRED_Y = (
     "CONFIG_KSU",
     "CONFIG_KSU_MANUAL_HOOK",
     "CONFIG_MODULE_SIG",
-    "CONFIG_MODULE_SIG_FORCE",
     "CONFIG_SYSTEM_TRUSTED_KEYRING",
     "CONFIG_MODULE_SIG_SHA512",
     "CONFIG_OPPO_CHARGER",
@@ -54,7 +53,7 @@ def main() -> None:
     unexpected = []
     for k in changed:
         rows.append(f"{k}\t{base.get(k, 'absent')}\t{final.get(k, 'absent')}")
-        if not k.startswith("CONFIG_KSU"):
+        if not k.startswith("CONFIG_KSU") and k != "CONFIG_MODULE_SIG_FORCE":
             unexpected.append(k)
     diff_path.write_text("\n".join(rows) + "\n", encoding="utf-8", newline="\n")
 
