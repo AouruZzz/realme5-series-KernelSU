@@ -814,6 +814,47 @@ jobs:
           ln -sfn "$ksun_dir/kernel" "$TRIAL_DIR/drivers/kernelsu"
           test -f "$TRIAL_DIR/drivers/kernelsu/include/uapi/ksu.h"
           python3 .github/ksun/apply_hooks.py "$TRIAL_DIR"
+          # Sync latest_granting with KernelSU-Next's legacy reset_avc_cache() seqno
+          python3 - "$TRIAL_DIR/security/selinux/ss/services.c" "$ksun_dir/kernel/selinux/rules.c" <<'PY'
+          import sys
+          from pathlib import Path
+
+          svc, rls = Path(sys.argv[1]), Path(sys.argv[2])
+          s = svc.read_text(encoding="utf-8")
+          marker = "static u32 latest_granting;\n"
+          helper = (
+              "static u32 latest_granting;\n\n"
+              "u32 selinux_next_policy_seqno(void)\n"
+              "{\n"
+              "\tunsigned long flags;\n"
+              "\tu32 seqno;\n\n"
+              "\twrite_lock_irqsave(&policy_rwlock, flags);\n"
+              "\tseqno = ++latest_granting;\n"
+              "\twrite_unlock_irqrestore(&policy_rwlock, flags);\n"
+              "\treturn seqno;\n"
+              "}\n"
+          )
+          if "selinux_next_policy_seqno" not in s:
+              if marker not in s:
+                  raise SystemExit("latest_granting marker missing in services.c")
+              svc.write_text(s.replace(marker, helper, 1), encoding="utf-8")
+
+          r = rls.read_text(encoding="utf-8")
+          old = (
+              "\t/* 4.9: no selinux_state; use a monotonic local seqno for AVC/policyload notifications */\n"
+              "\tstatic u32 ksu_avc_seqno = 1;\n"
+              "\tu32 seqno = ++ksu_avc_seqno;"
+          )
+          new = (
+              "\textern u32 selinux_next_policy_seqno(void);\n"
+              "\tu32 seqno = selinux_next_policy_seqno();"
+          )
+          if "selinux_next_policy_seqno" not in r:
+              if old not in r:
+                  raise SystemExit("ksu_avc_seqno block missing in rules.c")
+              rls.write_text(r.replace(old, new, 1), encoding="utf-8")
+          print("OK: patched services.c and rules.c for AVC seqno sync")
+          PY
           git -C "$TRIAL_DIR" diff HEAD > "$BUILD_OUT/diagnostics/ksun-hooks.diff"
           git -C "$TRIAL_DIR" diff --exit-code HEAD -- include/linux/seccomp.h
 
@@ -926,9 +967,9 @@ jobs:
           if [[ "${BUILD_MODE:-}" == ksun-c63 ]]; then
             git -C "$TRIAL_DIR" diff HEAD > "$BUILD_OUT/diagnostics/ksun-postbuild.diff"
             git -C "$TRIAL_DIR" diff --exit-code HEAD -- include/linux/seccomp.h
-            grep -E "\b(ksu_handle_sys_reboot|ksu_handle_execveat|ksu_lsm_hook_init)\b" \
+            grep -E "\b(ksu_handle_sys_reboot|ksu_handle_execveat|ksu_lsm_hook_init|selinux_next_policy_seqno)\b" \
               "$BUILD_OUT/diagnostics/link-vmlinux.map" > "$BUILD_OUT/diagnostics/ksun-linked-symbols.txt"
-            for sym in ksu_handle_sys_reboot ksu_handle_execveat ksu_lsm_hook_init; do
+            for sym in ksu_handle_sys_reboot ksu_handle_execveat ksu_lsm_hook_init selinux_next_policy_seqno; do
               grep -qw "$sym" "$BUILD_OUT/diagnostics/ksun-linked-symbols.txt"
             done
           fi
