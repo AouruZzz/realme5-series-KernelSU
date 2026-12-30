@@ -1026,6 +1026,27 @@ jobs:
             done
           fi
 
+      - name: Build dummy 1B module (ksun-c63 only)
+        if: inputs.mode == 'ksun-c63'
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source "$GITHUB_WORKSPACE/ci-tools/full-args.sh"
+          dummy_src="$GITHUB_WORKSPACE/stock/android/kernel/msm-4.14/dummy-module"
+          test -f "$dummy_src/dummy_1b.c"
+          test -f "$dummy_src/Makefile"
+          make -C "$TRIAL_DIR" "${make_args[@]}" M="$dummy_src" modules
+          mkdir -p "$BUILD_OUT/diagnostics/dummy-1b"
+          cp "$dummy_src/dummy_1b.ko" "$BUILD_OUT/diagnostics/dummy-1b/"
+          strings "$dummy_src/dummy_1b.ko" > "$BUILD_OUT/diagnostics/dummy-1b/ko-strings.txt"
+          {
+            echo 'dummy_1b.ko modinfo (from strings):'
+            grep -E '^(vermagic|license|author|description)=' "$BUILD_OUT/diagnostics/dummy-1b/ko-strings.txt" || true
+            echo 'dummy_1b.ko __versions section (readelf -x):'
+            aarch64-linux-gnu-readelf -x __versions "$dummy_src/dummy_1b.ko" || true
+          } | tee "$BUILD_OUT/diagnostics/dummy-1b/modinfo.txt"
+          grep -q '^vermagic=4\.14\.117' "$BUILD_OUT/diagnostics/dummy-1b/modinfo.txt"
+
       - name: Record kernel ABI and compare with RMX2030 C.63
         if: inputs.mode == 'stock' || inputs.mode == 'abi-rtic' || inputs.mode == 'abi-shipping' || inputs.mode == 'abi-inode' || inputs.mode == 'abi-trust' || inputs.mode == 'abi-combined' || inputs.mode == 'ksun-c63' || steps.abi.outputs.full == 'true'
         env:
