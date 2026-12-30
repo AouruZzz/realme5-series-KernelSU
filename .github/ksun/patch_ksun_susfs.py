@@ -197,6 +197,13 @@ def patch_kernel_umount(root: Path) -> None:
         ),
         "kernel_umount.c susfs_try_umount hook",
     )
+    # Pastikan susfs_try_umount(0) tetap jalan walau ksu_module_mounted == false
+    _ug_old = "\tif (!ksu_module_mounted) {\n\t\treturn 0;\n\t}\n"
+    _ug_new = "#ifndef CONFIG_KSU_SUSFS_TRY_UMOUNT\n" + _ug_old + "#endif\n"
+    if _ug_new not in text:
+        if text.count(_ug_old) != 1:
+            raise SystemExit(f"STOP [kernel_umount.c]: expected 1 ksu_module_mounted gate, found {text.count(_ug_old)}")
+        text = text.replace(_ug_old, _ug_new, 1)
     p.write_text(text, encoding="utf-8", newline="\n")
 
 
@@ -313,6 +320,13 @@ def main() -> None:
             lambda m: "#ifdef CONFIG_KSU_SUSFS_TRY_UMOUNT\n\tsusfs_try_umount(0);\n#endif\n" + m.group(1),
             "kernel_umount.c susfs_try_umount hook",
         )
+        # Pastikan susfs_try_umount(0) tetap jalan walau ksu_module_mounted == false
+        _ug_old = "\tif (!ksu_module_mounted) {\n\t\treturn 0;\n\t}\n"
+        _ug_new = "#ifndef CONFIG_KSU_SUSFS_TRY_UMOUNT\n" + _ug_old + "#endif\n"
+        if _ug_new not in t_um:
+            if t_um.count(_ug_old) != 1:
+                raise SystemExit(f"STOP [kernel_umount.c]: expected 1 ksu_module_mounted gate, found {t_um.count(_ug_old)}")
+            t_um = t_um.replace(_ug_old, _ug_new, 1)
         p_um.write_text(t_um, encoding="utf-8", newline="\n")
 
     patch_setuid_hook(root)
