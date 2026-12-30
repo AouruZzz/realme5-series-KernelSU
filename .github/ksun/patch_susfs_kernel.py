@@ -86,13 +86,16 @@ int ksu_susfs_handle_prctl(unsigned long cmd, unsigned long arg3,
 		if (copy_to_user((void __user *)arg5, &error, sizeof(error)))
 			SUSFS_LOGE("copy_to_user() failed\\n");
 		return 0;
-	case CMD_SUSFS_RUN_UMOUNT_FOR_CURRENT_MNT_NS:
-		susfs_try_umount(current_uid().val);
+	case CMD_SUSFS_RUN_UMOUNT_FOR_CURRENT_MNT_NS: {
+		extern void susfs_run_try_umount_for_current_mnt_ns(void);
+
+		susfs_run_try_umount_for_current_mnt_ns();
 		if (arg5 && access_ok(VERIFY_WRITE, (void __user *)arg5, sizeof(error))) {
 			if (copy_to_user((void __user *)arg5, &error, sizeof(error)))
 				SUSFS_LOGE("copy_to_user() failed\\n");
 		}
 		return 0;
+	}
 #endif
 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 	case CMD_SUSFS_SET_UNAME:
