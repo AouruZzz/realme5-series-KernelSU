@@ -450,7 +450,7 @@ def main() -> None:
     susfs_c_src = (sdir / "kernel_patches/fs/susfs.c").read_text(encoding="utf-8")
     (kdir / "fs/susfs.c").write_text(susfs_c_src.rstrip() + "\n" + PRCTL_BRIDGE.lstrip("\n"), encoding="utf-8", newline="\n")
     (kdir / "include/linux/susfs_def.h").write_text(
-        (sdir / "kernel_patches/include/linux/susfs_def.h").read_text(encoding="utf-8"),
+        (sdir / "kernel_patches/include/linux/susfs_def.h").read_text(encoding="utf-8").replace("<linux/bits.h>", "<linux/bitops.h>"),
         encoding="utf-8",
         newline="\n",
     )
