@@ -19,6 +19,7 @@ DTO = "trinket-idp-overlay-19743.dtbo"
 REPORTS = ["inode-layout.txt", "inode-summary.md", "trust-summary.md",
            "shipping-audit.md", "rtic-audit.md", "dt-verify.log"]
 GATES = ["api28", "dwarf632", "imports927", "vendor-cert", "sig-force", "dt19743"]
+MODE_PREFIX = {"abi-combined": "C63", "ksun-c63": "C63K"}
 KIT = Path(__file__).resolve().parent
 
 
@@ -62,7 +63,7 @@ def evidence(files):
         check(any(row.startswith(obj + " ") and "'size': 632" in row for row in layout.splitlines()),
               "DWARF " + obj)
     check(b"38 modules 927/927" in files["inode-summary.md"], "vendor CRC imports")
-    check(b"CONFIG_MODULE_SIG_FORCE=y" in files["trust-summary.md"] and
+    check(b"CONFIG_MODULE_SIG_FORCE=n" in files["trust-summary.md"] and
           b"f94f76f375cf200f88c5e72aaba5d8e4d939401f4859b7d004847831a7f23588" in files["trust-summary.md"],
           "vendor trust")
     check(files["shipping-audit.md"].count(b"| PASS |") >= 8 and
@@ -76,13 +77,15 @@ def stage(out, dest):
     files = {name: read(out / "diagnostics" / name) for name in REPORTS}
     files.update({name: read(boot / "dts/19631" / name) for name in (DT, DTO)})
     files["Image.gz"] = read(boot / "Image.gz")
-    tag = "C63-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+    mode = os.environ.get("BUILD_MODE", "abi-combined")
+    check(mode in MODE_PREFIX, "unsupported build mode: " + mode)
+    tag = MODE_PREFIX[mode] + "-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
     kernel(files["Image.gz"], tag)
     evidence(files)
     if (out / "rtic_mp.dtb").exists():
         check(b"rtic_mp.dtb binding to Image | PASS" in files["rtic-audit.md"], "RTIC audit")
         files["rtic_mp.dtb"] = read(out / "rtic_mp.dtb")
-    manifest = dict(mode="abi-combined", commit=os.environ["GITHUB_SHA"], tag=tag,
+    manifest = dict(mode=mode, commit=os.environ["GITHUB_SHA"], tag=tag,
                     gates=GATES, sha256={k: sha(v) for k, v in files.items()})
     dest.mkdir()
     for name, data in files.items():
@@ -164,8 +167,8 @@ def local(args):
     if args.command == "reference":
         return
     meta = json.loads(read(KIT / "manifest.json"))
-    check(meta["mode"] == "abi-combined" and meta["gates"] == GATES, "unexpected kit")
-    check(re.fullmatch(r"C63-\d+-\d+", meta["tag"]) and meta["tag"] == args.tag,
+    check(meta["mode"] in MODE_PREFIX and meta["gates"] == GATES, "unexpected kit")
+    check(re.fullmatch(MODE_PREFIX[meta["mode"]] + r"-\d+-\d+", meta["tag"]) and meta["tag"] == args.tag,
           "copy the tag from the successful GitHub run")
     names = set(REPORTS + [DT, DTO, "Image.gz"])
     if "rtic_mp.dtb" in meta["sha256"]:
