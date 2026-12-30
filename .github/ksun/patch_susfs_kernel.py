@@ -441,6 +441,19 @@ def patch_c63_hunks(kdir: Path) -> None:
     )
     p.write_text(t, encoding="utf-8", newline="\n")
 
+    # 10. fs/statfs.c (hide SUSFS mount.h include/body from genksyms to keep vfs_statfs CRC)
+    p = kdir / "fs/statfs.c"
+    t = p.read_text(encoding="utf-8")
+    t, n = re.subn(
+        r"^#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT$",
+        "#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) && !defined(__GENKSYMS__)",
+        t,
+        flags=re.MULTILINE,
+    )
+    if n != 3:
+        raise SystemExit(f"STOP [susfs-kernel statfs.c genksyms]: expected 3 matches, found {n}")
+    p.write_text(t, encoding="utf-8", newline="\n")
+
 
 def main() -> None:
     if len(sys.argv) not in (3, 4):
