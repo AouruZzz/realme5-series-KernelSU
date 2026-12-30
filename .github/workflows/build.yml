@@ -38,6 +38,9 @@ jobs:
       KSUN_REPO: https://github.com/KernelSU-Next/KernelSU-Next.git
       KSUN_REF: legacy
       KSUN_COMMIT: aff55cb161b41be6668079b32db9b8609c7640fa
+      SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+      SUSFS_REF: kernel-4.14
+      SUSFS_COMMIT: 77905b5a071e6f3669e3b1814cea30147c0801da
 
     defaults:
       run:
@@ -796,6 +799,7 @@ jobs:
           python3 .github/ksun/patch_sucompat.py "$ksun_dir"
           python3 .github/ksun/patch_uid_policy.py "$ksun_dir"
           python3 .github/ksun/patch_allowlist.py "$ksun_dir"
+          python3 .github/ksun/patch_ksun_susfs.py "$ksun_dir"
 
           # Disable unused struct seccomp filter_count auto-patch (put_seccomp_filter exists on 4.14.117).
           python3 - "$ksun_dir/kernel/Kbuild" <<'PY'
@@ -815,6 +819,13 @@ jobs:
           ln -sfn "$ksun_dir/kernel" "$TRIAL_DIR/drivers/kernelsu"
           test -f "$TRIAL_DIR/drivers/kernelsu/include/uapi/ksu.h"
           python3 .github/ksun/apply_hooks.py "$TRIAL_DIR"
+          susfs_dir="$GITHUB_WORKSPACE/susfs-src"
+          rm -rf "$susfs_dir"
+          git clone --single-branch --branch "$SUSFS_REF" "$SUSFS_REPO" "$susfs_dir"
+          git -C "$susfs_dir" checkout --detach "$SUSFS_COMMIT"
+          test "$(git -C "$susfs_dir" rev-parse HEAD)" = "$SUSFS_COMMIT"
+          printf 'SUSFS ref: %s\nSUSFS commit: %s\n' "$SUSFS_REF" "$SUSFS_COMMIT" | tee -a "$BUILD_OUT/diagnostics/build-info.txt"
+          python3 .github/ksun/patch_susfs_kernel.py "$TRIAL_DIR" "$susfs_dir" .github/ksun/susfs.h
           # Sync latest_granting with KernelSU-Next's legacy reset_avc_cache() seqno
           python3 - "$TRIAL_DIR/security/selinux/ss/services.c" "$ksun_dir/kernel/selinux/rules.c" <<'PY'
           import sys
